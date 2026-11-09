@@ -547,6 +547,12 @@ async def edit_metadata(
             )
 
     existing_mdata = _parse_mdata(submission)
+    # A license is one value, not a bag of independent keys: an edit replaces it
+    # whole. Deep-merging {name: "MIT License"} into a stored CC-BY object would
+    # keep the old identifier and url, and the card (which prefers identifier)
+    # would go on showing the old license.
+    if "license" in updates:
+        existing_mdata.pop("license", None)
     deep_merge(existing_mdata, updates)
 
     try:

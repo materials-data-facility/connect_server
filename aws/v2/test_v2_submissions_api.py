@@ -225,6 +225,34 @@ class TestMetadataEdit:
         assert record["status"] == "pending_curation"
         assert record["dataset_mdata"][field] == value
 
+    def test_edit_license_replaces_the_stored_license_whole(self, env):
+        """Changing the license must not keep the old identifier or url."""
+        client = TestClient(app)
+        source_id = _submit(client)["source_id"]
+
+        first = client.post(
+            f"/submissions/{source_id}/metadata",
+            headers=HEADERS,
+            json={"license": {
+                "name": "Creative Commons Attribution 4.0",
+                "identifier": "CC-BY-4.0",
+                "url": "https://creativecommons.org/licenses/by/4.0/",
+            }},
+        )
+        assert first.status_code == 200, first.json()
+
+        second = client.post(
+            f"/submissions/{source_id}/metadata",
+            headers=HEADERS,
+            json={"license": {"name": "MIT License"}},
+        )
+        assert second.status_code == 200, second.json()
+
+        stored = _status(client, source_id, version="1.0")["dataset_mdata"]["license"]
+        assert stored.get("name") == "MIT License"
+        assert not stored.get("identifier")
+        assert not stored.get("url")
+
     @pytest.mark.parametrize("field,value", NEW_EDITABLE_FIELDS)
     def test_edit_new_field_published_creates_minor_bump(self, env, field, value):
         """Migrated-record corrections on published data create version 1.1."""
