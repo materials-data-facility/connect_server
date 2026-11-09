@@ -107,7 +107,7 @@ datasets, in exactly the same response shape as a keyword search (with
 | `limit` | int | Page size (default 20, max 50) |
 | `offset` | int | Pagination offset (default 0) |
 | `type` | string | `all`, `datasets`, or `streams` (default `all`) |
-| `sort` | string | `relevance` (default), `newest`, or `most_viewed`. Without a `q` this is always `newest` — relevance has nothing to rank. `most_viewed` currently falls back to `newest`. |
+| `sort` | string | `relevance` (default), `newest`, or `most_viewed`. Without a `q` this is always `newest` — relevance has nothing to rank. `most_viewed` falls back to `newest` until the server enables it (`SEARCH_MOST_VIEWED_FROM_INDEX`). |
 | `year` | string | Filter by publication year (e.g. `2024`) |
 | `organization` | string | Filter by organization (e.g. `MDF Open`) |
 | `author` | string | Filter by author name (e.g. `Blaiszik, Ben`) |
@@ -170,6 +170,12 @@ part of the name. Use repeated `author` params to select several.
 
 **Notes:**
 - `score` is relevance ranking (higher = better match)
+- `license` — one SPDX-style spelling per license (`CC-BY-4.0`, `CC0-1.0`,
+  `CC-BY-SA-4.0`, `MIT`, `Apache-2.0`, ...): the record's license identifier
+  when it has one, else its normalised name; unrecognised names pass through
+  unchanged; `null` when the record has no license. Same table as the card and
+  the web's `normalizeLicense`.
+- `size_bytes` / `file_count` — `null` when unknown (no file listing yet)
 - `latest` — whether this is the most recent version
 - `download_url` — direct download link (may be absent)
 - `root_version` — the first version's versioned ID (for version chain navigation)
@@ -230,9 +236,9 @@ Both accept optional auth. When authenticated, the response includes permissions
     "stats": {
       "file_types": ["csv", "json"],
       "data_sources_count": 1,
-      "file_count": 0,
-      "total_bytes": 0,
-      "size_human": "0 B"
+      "file_count": 42,
+      "total_bytes": 10485760,
+      "size_human": "10.0 MB"
     },
     "links": {
       "self": "/status/levine_abo2179_database_v2.1",
@@ -276,7 +282,10 @@ Both accept optional auth. When authenticated, the response includes permissions
 **`card` fields — always present:**
 - `source_id`, `version`, `title`, `authors`, `description`, `keywords`
 - `publisher`, `organization`, `status`, `created_at`, `updated_at`
-- `stats` — file type hints, counts
+- `stats` — file type hints, counts. `file_types` is the extensions found on
+  `data_sources` URLs, `[]` when none (a directory source); never `["unknown"]`.
+  `file_count` / `total_bytes` are `0` and `size_human` is `null` when the size
+  is unknown — render nothing rather than "0 B".
 - `links` — relative API links
 - `data_sources` — list of data source URIs
 
@@ -284,9 +293,16 @@ Both accept optional auth. When authenticated, the response includes permissions
 - `doi` — DOI string (without `https://doi.org/` prefix)
 - `download_url` — direct download URL for the dataset archive
 - `archive_size` — size of the zip archive in bytes
-- `license` — license name string
+- `license` — license string, normalised as in search results (`CC-BY-4.0`, not
+  `Creative Commons Attribution 4.0`)
 - `ml` — ML metadata summary (only for ML-ready datasets)
-- `profile_summary` — file-level profiling data (only for profiled datasets)
+- `profile_summary` — file-level profiling data (only for profiled datasets).
+  `tabular_summary` / `sample_rows` appear only when a profiled file has columns.
+  A **listing-only** profile (migrated datasets; built from a directory listing,
+  no file contents read) carries just `total_files`, `total_bytes` and
+  `formats`, and its `formats` maps extension → `{"count", "bytes"}`
+  (`{"cif": {"count": 120, "bytes": 3400000}}`) where a content profile maps
+  format → count. Files without an extension are counted under `"(none)"`.
 - `methods`, `facility` — experimental context
 - `link_health` — data availability, `{"status": "ok"|"degraded"|"broken"|"unverifiable", "checked_at": "<iso>"}`.
   Absent on datasets that have never been checked (do not render "unverified" for a missing key — render
@@ -506,7 +522,18 @@ GET /preview/{source_id}/files/{path} → Single file detail
 GET /preview/{source_id}/sample    → Sample rows from first tabular file
 ```
 
-No auth required. Published datasets only.
+No auth required. Published datasets only. All four answer 404 for a dataset
+with no profile.
+
+**Listing-only profiles.** Migrated datasets get a profile built from a
+directory listing (`scripts/backfill_listing_profiles.py`): names, sizes and
+extensions only. Its profile has `"profile_kind": "listing"`, `root` (the
+listed `globus://` directory), `formats` as extension → `{"count", "bytes"}`,
+at most 2 000 `files` entries (`{path, filename, size_bytes, format}`, where
+`format` is the extension) and `"truncated": true` when the dataset has more
+files than that — `total_files` / `total_bytes` always cover every file. On
+such a dataset `/files` lists those entries (`content_type: null`), and
+`/sample` answers 200 with `{"message": "No previewable data found"}`.
 
 **`GET /preview/{source_id}` response:**
 ```json

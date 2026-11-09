@@ -9,7 +9,7 @@ import os
 from typing import Any, Dict, List, Optional
 
 from v2.link_health import public_link_health
-from v2.metadata import parse_metadata
+from v2.metadata import license_display, parse_metadata
 from v2.store import get_store
 from v2.submission_utils import record_previous_version, record_root_version
 
@@ -31,14 +31,18 @@ def _parse_size(total_bytes: int) -> str:
 
 
 def _extract_file_types(data_sources: List[str]) -> List[str]:
-    """Extract file type hints from data sources."""
+    """Extract file type hints from data sources.
+
+    An empty list when nothing is known: migrated records point at a
+    directory, and a ``["unknown"]`` placeholder read as a real file type.
+    """
     extensions = set()
     for source in (data_sources or []):
         if "." in source:
             ext = source.rsplit(".", 1)[-1].lower()
             if len(ext) <= 5 and ext.isalnum():
                 extensions.add(ext)
-    return sorted(extensions) if extensions else ["unknown"]
+    return sorted(extensions)
 
 
 def build_dataset_card(record: Dict[str, Any]) -> Dict[str, Any]:
@@ -95,7 +99,9 @@ def build_dataset_card(record: Dict[str, Any]) -> Dict[str, Any]:
             "data_sources_count": len(meta.data_sources),
             "file_count": record.get("file_count", 0),
             "total_bytes": record.get("total_bytes", 0),
-            "size_human": _parse_size(record.get("total_bytes", 0)),
+            # None when the size is unknown (absent or 0), never a "0 B"
+            # placeholder that reads as an empty dataset.
+            "size_human": _parse_size(record["total_bytes"]) if record.get("total_bytes") else None,
         },
         # Links
         "links": {
@@ -133,9 +139,10 @@ def build_dataset_card(record: Dict[str, Any]) -> Dict[str, Any]:
             ml_summary["short_name"] = meta.ml.short_name
         card["ml"] = ml_summary
 
-    # License
-    if meta.license:
-        card["license"] = meta.license.name
+    # License: one SPDX-style spelling (identifier, else the normalised name).
+    license_label = license_display(meta.license)
+    if license_label:
+        card["license"] = license_label
 
     # DOI — versions created by a metadata edit carry only the inherited
     # dataset (concept) DOI, never a per-version one.
@@ -178,7 +185,9 @@ def build_dataset_card(record: Dict[str, Any]) -> Dict[str, Any]:
                 "total_bytes": profile.get("total_bytes"),
                 "formats": profile.get("formats", {}),
             }
-            # Tabular summary from first file with columns
+            # Tabular summary from first file with columns. A listing-only
+            # profile (scripts/backfill_listing_profiles.py: names and sizes,
+            # no content reads) has none, so it gets formats and totals only.
             for fp in profile.get("files", []):
                 cols = fp.get("columns", [])
                 if cols:

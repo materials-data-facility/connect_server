@@ -36,6 +36,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from v2.metadata import normalize_license
 from v2.submission_utils import (
     record_legacy_source_id,
     record_previous_version,
@@ -482,6 +483,10 @@ class GlobusSearchClient:
             "location": location,
             "size_bytes": submission.get("total_bytes"),
             "file_count": submission.get("file_count"),
+            # Mirrored for the most_viewed sort (v2.search._MOST_VIEWED_SORT).
+            # A snapshot taken when the entry is written; it is only as fresh
+            # as the last publish or reindex. Not part of any /search result.
+            "view_count": int(submission.get("view_count") or 0),
         }
 
         # doi = version-specific DOI if present, otherwise the dataset DOI.
@@ -1053,13 +1058,17 @@ class MockGlobusSearchClient:
             field = _canonical_field(clause.get("field_name"))
             descending = clause.get("order", "asc") == "desc"
 
-            def key(entry: Dict[str, Any], field=field) -> str:
+            def key(entry: Dict[str, Any], field=field) -> tuple:
                 value: Any = _flat_content(entry.get("content"))
                 for part in field.split("."):
                     if not isinstance(value, dict):
-                        return ""
+                        return (0, 0, "")
                     value = value.get(part)
-                return "" if value is None else str(value)
+                # Numbers compare as numbers (the real index sorts a numeric
+                # field numerically: 10 views outrank 9), everything else as text.
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    return (1, value, "")
+                return (0, 0, "" if value is None else str(value))
 
             ordered.sort(key=key, reverse=descending)
         return ordered
@@ -1133,7 +1142,9 @@ def _result_from_content(content: Dict[str, Any], score: Any = 0) -> Dict[str, A
         "organization": flat.get("organization"),
         "domains": flat.get("domains") or [],
         "doi": flat.get("doi") or flat.get("dataset_doi"),
-        "license": flat.get("license") or None,
+        # Normalised at response time: the index still holds the spellings the
+        # v1 migration wrote ("Creative Commons Attribution 4.0", "CC-BY 4.0").
+        "license": normalize_license(flat.get("license")),
         "size_bytes": flat.get("size_bytes"),
         "file_count": flat.get("file_count"),
         "status": flat.get("status") or "published",

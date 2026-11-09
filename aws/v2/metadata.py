@@ -13,6 +13,7 @@ Key components:
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -56,6 +57,166 @@ class License(BaseModel):
     name: str
     url: Optional[str] = None
     identifier: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# License spelling
+#
+# The index holds one license under several spellings ("CC-BY-4.0",
+# "Creative Commons Attribution 4.0", "CC-BY 4.0", ...). normalize_license()
+# maps every known spelling to one SPDX-style id and passes anything it does
+# not recognise through unchanged. It is a port of the front end's
+# normalizeLicense (mdf-next2 lib/display.ts) and must produce the same
+# canonical forms, so a license reads the same in the API, the CLI and the
+# web pages. Change the two together.
+# ---------------------------------------------------------------------------
+
+# Simple (non-Creative-Commons) licenses: pattern -> SPDX id. The GPL entry
+# keeps its major version.
+_SIMPLE_LICENSES = [
+    (re.compile(r"^(?:the )?mit(?: licen[sc]e)?$", re.I), "MIT"),
+    (
+        re.compile(
+            r"^(?:the )?(?:gnu )?(?:general public licen[sc]e|gpl)[ -]?v?(?:ersion )?([23])(?:\.0)?(?:[ -]only)?$",
+            re.I,
+        ),
+        lambda m: f"GPL-{m.group(1)}.0",
+    ),
+    (re.compile(r"^apache(?: licen[sc]e)?,?[ -]?v?(?:ersion )?2(?:\.0)?$", re.I), "Apache-2.0"),
+    (re.compile(r"^bsd[ -]?3[ -]?clause(?: licen[sc]e)?$", re.I), "BSD-3-Clause"),
+    (re.compile(r"^(?:mozilla public licen[sc]e|mpl)[ -]?v?(?:ersion )?2(?:\.0)?$", re.I), "MPL-2.0"),
+    (re.compile(r"^(?:the )?unlicen[sc]e$", re.I), "Unlicense"),
+]
+
+# Words a Creative Commons license name may carry besides its elements.
+_CC_FILLER = frozenset({
+    "creative", "commons", "cc", "license", "licence", "international",
+    "generic", "unported", "version", "the",
+})
+
+_CC_URL = re.compile(
+    r"^https?://(?:www\.)?creativecommons\.org/(?:licenses/([a-z-]+)|publicdomain/(zero))"
+    r"/(\d+(?:\.\d+)?)(?:/([a-z]{2}))?/?(?:legalcode)?$",
+    re.I,
+)
+
+
+def _cc_version(version: Optional[str]) -> Optional[str]:
+    if not version:
+        return None
+    return version if "." in version else f"{version}.0"
+
+
+def _cc_id(nc: bool, sa: bool, nd: bool, version: Optional[str], jurisdiction: Optional[str]) -> str:
+    """BY + optional NC / SA / ND -> ``CC-BY-NC-SA-4.0[-US]``."""
+    parts = ["CC", "BY"]
+    if nc:
+        parts.append("NC")
+    if sa:
+        parts.append("SA")
+    if nd:
+        parts.append("ND")
+    if version:
+        parts.append(version)
+        if jurisdiction:
+            parts.append(jurisdiction)
+    return "-".join(parts)
+
+
+def _license_from_cc_url(value: str) -> Optional[str]:
+    match = _CC_URL.match(value)
+    if not match:
+        return None
+    elements, zero, version, jurisdiction = match.groups()
+    if zero:
+        return "CC0-1.0"
+    parts = set(elements.lower().split("-"))
+    if "by" not in parts:
+        return None
+    return _cc_id(
+        "nc" in parts, "sa" in parts, "nd" in parts,
+        _cc_version(version), jurisdiction.upper() if jurisdiction else None,
+    )
+
+
+def _license_from_cc_name(value: str) -> Optional[str]:
+    """Creative Commons names in spelled-out, abbreviated and CC-website forms.
+
+    Returns None for anything carrying a word it does not recognise, so an
+    unfamiliar variant passes through verbatim rather than being misread.
+    """
+    lower = " ".join(value.lower().split())
+    if re.match(r"^cc ?-?0\b|^cc ?zero\b|^creative commons zero\b", lower):
+        if re.match(
+            r"^(cc ?-?0|cc ?zero|creative commons zero)( v?1(\.0)?)?( universal)?( license)?$",
+            lower,
+        ):
+            return "CC0-1.0"
+        return None
+    if not re.match(r"^(creative commons|cc\b|attribution\b)", lower):
+        return None
+
+    version: Optional[str] = None
+    jurisdiction: Optional[str] = None
+    by = nc = sa = nd = False
+    rest, us_count = re.subn(r"\bunited states\b", " ", lower, count=1)
+    if us_count:
+        jurisdiction = "US"
+    for token in (t for t in re.split(r"[\s\-_/(),]+", rest) if t):
+        if re.match(r"^v?\d+(\.\d+)?$", token):
+            if version:
+                return None
+            version = _cc_version(token.lstrip("v"))
+        elif token in ("by", "attribution"):
+            by = True
+        elif token in ("nc", "noncommercial"):
+            nc = True
+        elif token in ("sa", "sharealike"):
+            sa = True
+        elif token in ("nd", "noderivs", "noderivatives"):
+            nd = True
+        elif token == "us":
+            jurisdiction = "US"
+        elif token not in _CC_FILLER:
+            return None
+    # Every CC license but CC0 carries BY; SA and ND are mutually exclusive.
+    if not by or (sa and nd):
+        return None
+    return _cc_id(nc, sa, nd, version, jurisdiction)
+
+
+def normalize_license(raw: Any) -> Optional[str]:
+    """One SPDX-style spelling per license; unknown strings pass through trimmed.
+
+    ``Creative Commons Attribution 4.0``, ``CC-BY 4.0``, ``CC BY 4.0`` and
+    ``CC-BY-4.0`` all become ``CC-BY-4.0``; likewise CC0-1.0, the other CC
+    variants (``CC-BY-SA-4.0``, ``CC-BY-NC-3.0-US``, ...), MIT, GPL-3.0,
+    Apache-2.0, BSD-3-Clause, MPL-2.0 and Unlicense. Blank or non-string -> None.
+    """
+    if not isinstance(raw, str):
+        return None
+    value = " ".join(raw.split())
+    if not value:
+        return None
+    from_url = _license_from_cc_url(value)
+    if from_url:
+        return from_url
+    for pattern, spdx in _SIMPLE_LICENSES:
+        match = pattern.match(value)
+        if match:
+            return spdx(match) if callable(spdx) else spdx
+    return _license_from_cc_name(value) or value
+
+
+def license_display(license: Optional["License"]) -> Optional[str]:
+    """The one license string the API emits for a record.
+
+    ``identifier`` when present, else ``name``, normalised either way (an
+    SPDX identifier normalises to itself).
+    """
+    if license is None:
+        return None
+    return normalize_license(license.identifier) or normalize_license(license.name)
 
 
 class ExternalSource(BaseModel):

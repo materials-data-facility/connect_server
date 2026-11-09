@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException
 
-from v2.metadata import parse_metadata
+from v2.metadata import license_display, parse_metadata
 from v2.submission_utils import dataset_mdata_dict, resolve_record_acl
 from v2.store import get_store
 from v2.stream_store import get_stream_store
@@ -62,16 +62,31 @@ BROWSE_QUERY = "*"
 # (it was mdf.ingest_date before the content flatten).
 _RECENCY_SORT = [{"field_name": "ingest_date", "order": "desc"}]
 
+# Most-viewed ordering. build_gmeta_entry mirrors submissions.view_count into
+# the entry, but only when an entry is (re)written: entries ingested before the
+# mirror existed have no view_count, and a live count drifts from the index
+# between reindexes because increment_counter never touches Search. So this is
+# OFF until (1) the index has been reindexed from the store so every entry
+# carries the field and (2) something refreshes it on a schedule. Turn it on
+# with SEARCH_MOST_VIEWED_FROM_INDEX=true; until then most_viewed falls back to
+# recency, which keeps the option selectable and honest instead of returning an
+# arbitrary order. Ties (most datasets have 0 views) break newest-first.
+_MOST_VIEWED_SORT = [
+    {"field_name": "view_count", "order": "desc"},
+    {"field_name": "ingest_date", "order": "desc"},
+]
+
+
+def _most_viewed_strategy() -> List[Dict[str, str]]:
+    """The most_viewed clause for this process (read once, at import)."""
+    flag = (os.environ.get("SEARCH_MOST_VIEWED_FROM_INDEX") or "").strip().lower()
+    return _MOST_VIEWED_SORT if flag in ("1", "true", "yes") else _RECENCY_SORT
+
+
 SORT_STRATEGIES: Dict[str, Optional[List[Dict[str, str]]]] = {
     "relevance": None,
     "newest": _RECENCY_SORT,
-    # Seam for most-viewed. Per-dataset view counts already exist in the store
-    # (submissions.view_count), but they are not mirrored into the search index,
-    # so there is no field to sort on there yet. Falling back to recency keeps
-    # the option selectable and honest instead of returning an arbitrary order.
-    # To implement: write the counter into the GMeta entry, then point this
-    # entry at [{"field_name": "view_count", "order": "desc"}].
-    "most_viewed": _RECENCY_SORT,
+    "most_viewed": _most_viewed_strategy(),
 }
 
 DEFAULT_SORT = "relevance"
@@ -244,7 +259,7 @@ def _format_dataset_result(record: Dict[str, Any], score: float) -> Dict[str, An
         "organization": record.get("organization"),
         "domains": meta.domains,
         "doi": record.get("doi") or record.get("dataset_doi"),
-        "license": meta.license.identifier or meta.license.name if meta.license else None,
+        "license": license_display(meta.license),
         "size_bytes": record.get("total_bytes"),
         "file_count": record.get("file_count"),
         "status": record.get("status"),
@@ -342,7 +357,13 @@ def search_datasets(
         if score > 0:
             results.append((score, record))
 
-    if browsing or resolve_sort(sort) is _RECENCY_SORT:
+    if resolve_sort(sort) is _MOST_VIEWED_SORT:
+        # The store holds the live counter, so the fallback needs no index.
+        results.sort(
+            key=lambda x: (int(x[1].get("view_count") or 0), _record_recency(x[1])),
+            reverse=True,
+        )
+    elif browsing or resolve_sort(sort) is _RECENCY_SORT:
         results.sort(key=lambda x: _record_recency(x[1]), reverse=True)
     else:
         results.sort(key=lambda x: x[0], reverse=True)

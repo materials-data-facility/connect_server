@@ -137,6 +137,76 @@ class TestResolveSort:
         assert resolve_sort(SORT_MOST_VIEWED) == resolve_sort(SORT_NEWEST)
 
 
+class TestMostViewed:
+    """view_count is mirrored into the entry; the sort is switched on by env."""
+
+    def _seeded_client(self):
+        from v2.search_client import MockGlobusSearchClient
+
+        client = MockGlobusSearchClient()
+        for source_id, views, created in (
+            ("ds-9", 9, "2026-01-01T00:00:00Z"),
+            ("ds-10", 10, "2026-01-02T00:00:00Z"),
+            ("ds-0-new", 0, "2026-01-04T00:00:00Z"),
+            ("ds-none-old", None, "2026-01-03T00:00:00Z"),
+        ):
+            record = _submission(source_id, authors=["A, B"], created_at=created)
+            if views is not None:
+                record["view_count"] = views
+            client.ingest(record)
+        return client
+
+    def test_entry_carries_view_count_but_results_do_not(self):
+        client = self._seeded_client()
+        assert client.get_entry("ds-10")["content"]["view_count"] == 10
+        assert client.get_entry("ds-none-old")["content"]["view_count"] == 0
+        result = client.faceted_search("*")["results"][0]
+        assert "view_count" not in result
+
+    def test_index_sort_is_numeric_with_recency_tiebreak(self):
+        from v2.search import _MOST_VIEWED_SORT
+
+        result = self._seeded_client().faceted_search("*", sort=_MOST_VIEWED_SORT)
+        assert [r["source_id"] for r in result["results"]] == [
+            "ds-10", "ds-9", "ds-0-new", "ds-none-old",
+        ]
+
+    def test_flag_points_the_strategy_at_view_count(self, monkeypatch):
+        import v2.search as search_mod
+
+        monkeypatch.delenv("SEARCH_MOST_VIEWED_FROM_INDEX", raising=False)
+        assert search_mod._most_viewed_strategy() is search_mod._RECENCY_SORT
+        monkeypatch.setenv("SEARCH_MOST_VIEWED_FROM_INDEX", "true")
+        assert search_mod._most_viewed_strategy() == [
+            {"field_name": "view_count", "order": "desc"},
+            {"field_name": "ingest_date", "order": "desc"},
+        ]
+
+    def test_store_fallback_orders_by_live_view_count(self, monkeypatch):
+        """The DynamoDB fallback reads the counter from the store, no index needed."""
+        import v2.search as search_mod
+
+        rows = [
+            {**_submission("low", authors=["A, B"], created_at="2026-01-03T00:00:00Z"), "view_count": 2},
+            {**_submission("high", authors=["A, B"], created_at="2026-01-01T00:00:00Z"), "view_count": 30},
+            {**_submission("mid", authors=["A, B"], created_at="2026-01-02T00:00:00Z"), "view_count": 7},
+        ]
+
+        class Store:
+            def list_all(self, limit):
+                return rows
+
+        class DownSearch:
+            def faceted_search(self, *args, **kwargs):
+                return {"success": False, "error": "connection reset"}
+
+        monkeypatch.setattr(search_mod, "get_store", lambda: Store())
+        monkeypatch.setattr("v2.search_client.get_search_client", lambda: DownSearch())
+        monkeypatch.setitem(search_mod.SORT_STRATEGIES, SORT_MOST_VIEWED, search_mod._MOST_VIEWED_SORT)
+        body = search_mod.search_datasets("", sort=SORT_MOST_VIEWED)
+        assert [r["source_id"] for r in body["results"]] == ["high", "mid", "low"]
+
+
 # --- Mock index fidelity -----------------------------------------------------
 
 

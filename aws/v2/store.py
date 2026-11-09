@@ -50,6 +50,20 @@ DEFAULT_PUBLISH_LOCK_WAIT_SECONDS = 15.0
 CURATION_QUEUE_STATUSES = {"pending_curation", "approved", "rejected"}
 
 
+class ListingProfileConflict(RuntimeError):
+    """``update_listing_profile`` found no row, or a profile already there."""
+
+
+def _optional_int(value: Any) -> Optional[int]:
+    """Integer column value, or None for absent/unparseable."""
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 class PublishLockUnavailable(RuntimeError):
     """Another worker holds the publish lock for this dataset."""
 
@@ -267,6 +281,24 @@ class SubmissionStore:
         raise NotImplementedError
 
     def update_profile(self, source_id: str, version: str, profile_json: str) -> None:
+        raise NotImplementedError
+
+    def update_listing_profile(
+        self,
+        source_id: str,
+        version: str,
+        profile_json: str,
+        file_count: int,
+        total_bytes: int,
+    ) -> None:
+        """Store a listing-only profile plus the top-level ``file_count`` /
+        ``total_bytes`` it implies (scripts/backfill_listing_profiles.py).
+
+        Never replaces an existing ``dataset_profile`` (a content profile from
+        the async worker is strictly richer) and never creates a row: either
+        condition failing raises ``ListingProfileConflict``. ``updated_at`` is
+        left alone — derived data, not an edit, and owners see "updated ...".
+        """
         raise NotImplementedError
 
     def scan_by_transfer_status(self, transfer_status: str) -> List[Dict[str, Any]]:
@@ -642,6 +674,37 @@ class DynamoSubmissionStore(SubmissionStore):
             ExpressionAttributeValues={":profile": profile_json, ":updated_at": now},
         )
 
+    def update_listing_profile(
+        self,
+        source_id: str,
+        version: str,
+        profile_json: str,
+        file_count: int,
+        total_bytes: int,
+    ) -> None:
+        _reject_reserved_version(version)
+        try:
+            self.table.update_item(
+                Key={"source_id": source_id, "version": version},
+                UpdateExpression=(
+                    "SET dataset_profile = :profile, file_count = :fc, total_bytes = :tb"
+                ),
+                ConditionExpression=(
+                    "attribute_exists(source_id) AND attribute_not_exists(dataset_profile)"
+                ),
+                ExpressionAttributeValues={
+                    ":profile": profile_json,
+                    ":fc": int(file_count),
+                    ":tb": int(total_bytes),
+                },
+            )
+        except Exception as exc:
+            if _is_conditional_check_failure(exc):
+                raise ListingProfileConflict(
+                    f"{source_id} v{version}: missing, or already has a dataset_profile"
+                ) from exc
+            raise
+
     def update_embedding(
         self,
         source_id: str,
@@ -850,6 +913,8 @@ class SqliteSubmissionStore(SubmissionStore):
                     previous_version TEXT,
                     link_health TEXT,
                     link_health_checked_at TEXT,
+                    file_count INTEGER,
+                    total_bytes INTEGER,
                     PRIMARY KEY (source_id, version)
                 )
                 """
@@ -943,6 +1008,12 @@ class SqliteSubmissionStore(SubmissionStore):
                 self.conn.execute(
                     "ALTER TABLE submissions ADD COLUMN link_health_checked_at TEXT"
                 )
+            # File totals (listing profiles); top-level on DynamoDB already.
+            for counter in ("file_count", "total_bytes"):
+                if counter not in col_names:
+                    self.conn.execute(
+                        "ALTER TABLE submissions ADD COLUMN {} INTEGER".format(counter)
+                    )
 
     def _row_to_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
         data = dict(row)
@@ -991,6 +1062,10 @@ class SqliteSubmissionStore(SubmissionStore):
             data.pop("acl", None)
         for optional in ("source_name", "root_version", "previous_version"):
             if not data.get(optional):
+                data.pop(optional, None)
+        # Absent, as on a DynamoDB item that never had them, rather than None.
+        for optional in ("file_count", "total_bytes"):
+            if data.get(optional) is None:
                 data.pop(optional, None)
         return data
 
@@ -1064,8 +1139,8 @@ class SqliteSubmissionStore(SubmissionStore):
                     title_description_embedding, embedding_model, embedding_generated_at,
                     view_count, download_count, sync_content_hash, search_synced_hash,
                     last_synced_at, acl, source_name, root_version, previous_version,
-                    link_health, link_health_checked_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    link_health, link_health_checked_at, file_count, total_bytes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.get("source_id"),
@@ -1107,6 +1182,8 @@ class SqliteSubmissionStore(SubmissionStore):
                     record.get("previous_version"),
                     link_health,
                     link_health_checked_at,
+                    _optional_int(record.get("file_count")),
+                    _optional_int(record.get("total_bytes")),
                 ),
             )
 
@@ -1213,6 +1290,27 @@ class SqliteSubmissionStore(SubmissionStore):
             self.conn.execute(
                 "UPDATE submissions SET dataset_profile = ?, updated_at = ? WHERE source_id = ? AND version = ?",
                 (profile_json, now, source_id, version),
+            )
+
+    def update_listing_profile(
+        self,
+        source_id: str,
+        version: str,
+        profile_json: str,
+        file_count: int,
+        total_bytes: int,
+    ) -> None:
+        _reject_reserved_version(version)
+        with self.conn:
+            cur = self.conn.execute(
+                "UPDATE submissions SET dataset_profile = ?, file_count = ?, total_bytes = ? "
+                "WHERE source_id = ? AND version = ? "
+                "AND (dataset_profile IS NULL OR dataset_profile = '')",
+                (profile_json, int(file_count), int(total_bytes), source_id, version),
+            )
+        if cur.rowcount != 1:
+            raise ListingProfileConflict(
+                f"{source_id} v{version}: missing, or already has a dataset_profile"
             )
 
     def update_embedding(

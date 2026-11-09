@@ -193,6 +193,12 @@ class TestVersionPointers:
         card = build_dataset_card(_record(client, source_id, version="2.0"))
         assert card["previous_version"] == "1.0"
         assert card["root_version"] == "1.0"
+        # Unknown size reads as absent, not "0 B"; file types come only from
+        # data-source extensions, never an ["unknown"] placeholder.
+        assert card["stats"]["size_human"] is None
+        assert card["stats"]["total_bytes"] == 0
+        assert card["stats"]["file_types"] == ["csv"]
+        assert "file_count" not in _record(client, source_id, version="2.0")
 
     def test_legacy_composite_in_the_blob_still_reads(self):
         """Un-backfilled rows keep working through the tolerant reader."""
