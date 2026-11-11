@@ -1134,3 +1134,18 @@ def test_sync_no_ssm_dry_run_end_to_end(tmp_path):
     assert not (state_dir / "sync-watermark").exists()
     assert not (state_dir / "sync-lock").exists()
     assert json.loads((state_dir / "sync-last-report").read_text()) == report
+
+
+@pytest.mark.parametrize("argv,expected_refusal", [
+    (["--env", "prod"], True),
+    (["--env", "prod", "--dry-run"], False),
+    (["--env", "prod", "--allow-prod"], False),
+    (["--env", "staging"], False),
+])
+def test_sync_prod_write_requires_allow_prod(monkeypatch, argv, expected_refusal):
+    def lock(*args, **kwargs):
+        raise sync_script.LockHeldError("stop before any real work")
+
+    monkeypatch.setattr(sync_script, "acquire_local_lock", lock)
+    code = sync_script.run(sync_script._parser().parse_args(argv + ["--no-ssm"]))
+    assert code == (2 if expected_refusal else 4)

@@ -119,15 +119,21 @@ class SQSJobDispatcher(JobDispatcher):
         self.queue_url = queue_url
         self.client = boto3.client("sqs", region_name=AWS_REGION)
 
-    def dispatch(self, job_type: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def dispatch(
+        self, job_type: str, payload: Dict[str, Any], delay_seconds: int = 0,
+    ) -> Dict[str, Any]:
         message = {
             "job_type": job_type,
             "payload": payload,
             "created_at": _utc_now(),
         }
+        kwargs: Dict[str, Any] = {}
+        if delay_seconds > 0:
+            kwargs["DelaySeconds"] = min(int(delay_seconds), 900)  # SQS maximum
         resp = self.client.send_message(
             QueueUrl=self.queue_url,
             MessageBody=json.dumps(message),
+            **kwargs,
         )
         return {
             "mode": "sqs",
@@ -376,8 +382,24 @@ def enqueue_embedding_job(source_id: str, version: str) -> Dict[str, Any]:
     return get_job_dispatcher().dispatch(JOB_GENERATE_EMBEDDING, payload)
 
 
-def enqueue_snapshot_build_job() -> Dict[str, Any]:
-    return get_job_dispatcher().dispatch(JOB_BUILD_EMBEDDING_SNAPSHOT, {})
+def enqueue_snapshot_build_job(
+    await_embeddings: Optional[Dict[str, Any]] = None,
+    delay_seconds: int = 0,
+) -> Dict[str, Any]:
+    """Enqueue a snapshot build.
+
+    ``await_embeddings`` (set by the rebuild fan-out) makes the job wait for the
+    embedding jobs queued ahead of it: on SQS those run in parallel and out of
+    order, so a snapshot built straight away would miss most of them.
+    """
+    payload: Dict[str, Any] = {}
+    if await_embeddings is not None:
+        payload["await_embeddings"] = await_embeddings
+    dispatcher = get_job_dispatcher()
+    if delay_seconds and isinstance(dispatcher, SQSJobDispatcher):
+        return dispatcher.dispatch(JOB_BUILD_EMBEDDING_SNAPSHOT, payload,
+                                   delay_seconds=delay_seconds)
+    return dispatcher.dispatch(JOB_BUILD_EMBEDDING_SNAPSHOT, payload)
 
 
 def enqueue_rebuild_dispatch_job(
@@ -1136,9 +1158,64 @@ def _process_build_embedding_snapshot(payload: Dict[str, Any]) -> Dict[str, Any]
     from v2.embedding_snapshot import build_snapshot
     from v2.search import invalidate_author_index
 
+    wait = payload.get("await_embeddings")
+    if wait and isinstance(get_job_dispatcher(), SQSJobDispatcher):
+        pending = _embeddings_pending(wait)
+        attempt = int(wait.get("attempt", 0))
+        last = wait.get("last_pending")
+        stalled = int(wait.get("stalled", 0)) + 1 if last is not None and pending >= last else 0
+        if pending and attempt < SNAPSHOT_MAX_WAITS and stalled < SNAPSHOT_MAX_STALLED_WAITS:
+            enqueue_snapshot_build_job(
+                {**wait, "attempt": attempt + 1, "last_pending": pending, "stalled": stalled},
+                delay_seconds=SNAPSHOT_WAIT_SECONDS)
+            return {"success": True, "deferred": True, "attempt": attempt + 1,
+                    "pending_embeddings": pending}
+        if pending:
+            logger.warning("Building the embedding snapshot with %d embeddings still "
+                           "pending after %d waits", pending, attempt)
+
     result = build_snapshot()
     invalidate_author_index()
     return result
+
+
+# The snapshot job re-queues itself (SQS delay) while rebuild embeddings are still
+# outstanding. Records that can never embed (no text, persistent OpenAI errors)
+# stay pending forever, so it also stops once the count stops falling; the overall
+# cap bounds the wait. Either way the snapshot is built with what exists.
+SNAPSHOT_WAIT_SECONDS = 60
+SNAPSHOT_MAX_WAITS = 30
+SNAPSHOT_MAX_STALLED_WAITS = 3
+
+
+def _embedding_selected(sub: Dict[str, Any]) -> bool:
+    return (sub.get("status") == "published"
+            and dataset_mdata_dict(sub).get("latest") is not False)
+
+
+def _embedding_current(sub: Dict[str, Any]) -> bool:
+    from v2.embeddings import EMBEDDING_MODEL
+
+    return (bool(sub.get("embedding_model"))
+            and sub.get("embedding_model") == EMBEDDING_MODEL
+            and not _is_embedding_stale_record(sub))
+
+
+def _embeddings_pending(wait: Dict[str, Any]) -> int:
+    """Count records the rebuild described by ``wait`` has not embedded yet."""
+    from v2.store import get_store
+
+    requested_at = wait.get("requested_at") or ""
+    force = bool(wait.get("force"))
+    pending = 0
+    for sub in get_store().list_fanout_candidates():
+        if not _embedding_selected(sub):
+            continue
+        if not _embedding_current(sub):
+            pending += 1
+        elif force and (sub.get("embedding_generated_at") or "") < requested_at:
+            pending += 1
+    return pending
 
 
 def _is_embedding_stale_record(record: Dict[str, Any]) -> bool:
@@ -1274,19 +1351,18 @@ def _process_dispatch_embedding_rebuild(payload: Dict[str, Any]) -> Dict[str, An
     from v2.embeddings import EMBEDDING_MODEL
 
     build_snapshot_flag = payload.get("build_snapshot", True)
-    result = _fanout(
-        payload, JOB_GENERATE_EMBEDDING,
-        lambda sub: sub.get("status") == "published"
-        and dataset_mdata_dict(sub).get("latest") is not False,
-        lambda sub: bool(sub.get("embedding_model"))
-        and sub.get("embedding_model") == EMBEDDING_MODEL
-        and not _is_embedding_stale_record(sub),
-    )
+    # Stamped once; the continuation payload carries it so the snapshot waits
+    # for everything this rebuild queued, across every continuation.
+    payload = {**payload, "requested_at": payload.get("requested_at") or _utc_now()}
+    result = _fanout(payload, JOB_GENERATE_EMBEDDING, _embedding_selected, _embedding_current)
 
     snapshot_job: Dict[str, Any] = {"enqueued": False, "skipped": True}
     if build_snapshot_flag and not result["continued"]:
+        # A limited rebuild leaves the rest pending on purpose, so it doesn't wait.
+        wait = None if payload.get("limit") else {
+            "requested_at": payload["requested_at"], "force": bool(payload.get("force"))}
         try:
-            snapshot_job = enqueue_snapshot_build_job()
+            snapshot_job = enqueue_snapshot_build_job(wait)
             snapshot_job["enqueued"] = True
         except Exception as exc:
             snapshot_job = {"enqueued": False, "error": str(exc)}

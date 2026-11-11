@@ -276,6 +276,11 @@ def _parser():
     parser.add_argument("--no-ssm", action="store_true")
     parser.add_argument("--state-dir", default=".sync-state")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--allow-prod",
+        action="store_true",
+        help="Required to write the prod store and index (dry runs don't need it).",
+    )
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--report-file")
     parser.add_argument(
@@ -291,6 +296,10 @@ def _parser():
 
 
 def run(args):
+    if args.env == "prod" and not args.dry_run and not getattr(args, "allow_prod", False):
+        print("FATAL: writing prod requires --allow-prod (or use --dry-run).", file=sys.stderr)
+        return 2
+
     started = _now()
     ssm = None
     acquired = False

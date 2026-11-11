@@ -348,7 +348,11 @@ Resources:
         Variables:
           ENVIRONMENT: !Ref Environment
           STORE_BACKEND: dynamo
-          ASYNC_DISPATCH_MODE: inline
+          # Fan-out jobs (embedding rebuild, link-health sweep) and the post-publish
+          # embedding go back on the queue as their own jobs. Inline dispatch ran
+          # every per-record job inside one 120 s invocation and dead-lettered.
+          ASYNC_DISPATCH_MODE: !If [IsDevAuth, "inline", "sqs"]
+          ASYNC_QUEUE_URL: !Ref AsyncJobsQueue
           AUTH_MODE: !Ref AuthMode
           DYNAMO_SUBMISSIONS_TABLE: !Ref SubmissionsTable
           DYNAMO_STREAMS_TABLE: !Ref StreamsTable
@@ -426,6 +430,13 @@ Resources:
             BucketName: !Sub "mdf-embeddings-${Environment}-${AWS::AccountId}"
         - SQSPollerPolicy:
             QueueName: !GetAtt AsyncJobsQueue.QueueName
+        # Fan-out and continuation jobs are sent from the worker itself
+        # (SendMessageBatch is authorized by sqs:SendMessage).
+        - Statement:
+            Effect: Allow
+            Action:
+              - sqs:SendMessage
+            Resource: !GetAtt AsyncJobsQueue.Arn
         - Statement:
             Effect: Allow
             Action:

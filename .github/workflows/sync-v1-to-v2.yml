@@ -58,7 +58,8 @@ jobs:
         run: |
           python aws/v2/scripts/sync_prod_to_v2.py \
             --env "$SYNC_ENV" \
-            --run-source github-actions
+            --run-source github-actions \
+            ${{ env.SYNC_ENV == 'prod' && '--allow-prod' || '' }}
 
       - name: Gate on live legacy parity
         run: |

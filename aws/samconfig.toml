@@ -136,7 +136,13 @@ capabilities = "CAPABILITY_IAM CAPABILITY_AUTO_EXPAND"
 # ApiCustomDomainRegionalDomainName / ApiCustomDomainRegionalHostedZoneId outputs
 # (see README "Custom domain"). Alarms: set AlarmEmail to a monitored inbox, e.g.
 #   AlarmEmail="mdf-ops@uchicago.edu"
+# SearchSubjectBase is the search index's identity key and must never change once
+# anything is ingested. It is pinned to the same value as staging (the historical
+# v1 subject base) rather than derived from PortalUrl, so a display-URL change
+# can't orphan every entry. Emails need the materialsdatafacility.org SES identity
+# verified in this account and SES production access (v2/v2.md "Production Deploy
+# Checklist"); until then sends fail and are logged, publishing is unaffected.
 # Production has no test index. The API rejects test submissions while this
 # sentinel is configured, preventing them from targeting staging or a mock.
-parameter_overrides = 'Environment=prod AuthMode=production AllowAllCurators=false CuratorGroupIds=3ce2c53e-3752-11e8-891c-0e00fd09bf20 CuratorUserIds=c8741264-d274-11e5-bee7-f30dff9f1ea8,c8745ef4-d274-11e5-bee8-3b6845397ac9 DataCiteApiUrl=https://api.datacite.org DataCitePrefix=10.18126 UseMockDatacite=false SearchIndexUUID=fed3e94e-ddab-4f2d-97fd-8243f36dc676 TestSearchIndexUUID=not-configured ApiCustomDomainName="" ApiCustomDomainCertArn="" AlarmEmail=""'
+parameter_overrides = 'Environment=prod AuthMode=production AllowAllCurators=false CuratorGroupIds=3ce2c53e-3752-11e8-891c-0e00fd09bf20 CuratorUserIds=c8741264-d274-11e5-bee7-f30dff9f1ea8,c8745ef4-d274-11e5-bee8-3b6845397ac9 DataCiteApiUrl=https://api.datacite.org DataCitePrefix=10.18126 UseMockDatacite=false SearchIndexUUID=fed3e94e-ddab-4f2d-97fd-8243f36dc676 TestSearchIndexUUID=not-configured PortalUrl=https://www.materialsdatafacility.org CurationPortalUrl=https://www.materialsdatafacility.org/curation SearchSubjectBase=https://materialsdatafacility.org/detail EnableEmails=true SesFromEmail=noreply@materialsdatafacility.org CuratorEmails=materialsdatafacility@uchicago.edu ApiCustomDomainName="" ApiCustomDomainCertArn="" AlarmEmail=blaiszik@uchicago.edu'
 tags = "Project=mdf-connect Environment=prod Team=MDF"
