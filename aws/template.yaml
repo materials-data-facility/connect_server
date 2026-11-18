@@ -149,11 +149,11 @@ Parameters:
     Description: "Comma-separated curator email addresses for new-submission alerts."
   PortalUrl:
     Type: String
-    Default: "https://www.materialsdatafacility.org"
+    Default: "https://materialsdatafacility.org"
     Description: "Public dataset portal base URL."
   CurationPortalUrl:
     Type: String
-    Default: "https://www.materialsdatafacility.org/curation"
+    Default: "https://materialsdatafacility.org/curation"
     Description: "Curation review page URL (curators are redirected here)."
   SearchSubjectBase:
     Type: String

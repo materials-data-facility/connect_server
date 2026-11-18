@@ -159,10 +159,11 @@ def _detail_base() -> str:
       3. The historical production value.
 
     The host is canonicalized (leading ``www.`` stripped, a trailing ``/detail``
-    not doubled) because ``PORTAL_URL`` is a *display* URL and is deployed as
-    ``https://www.materialsdatafacility.org``, while every subject already in the
-    index is ``https://materialsdatafacility.org/detail/...``. Canonicalizing
-    keeps the two spellings pointing at one identity.
+    not doubled) because ``PORTAL_URL`` is a *display* URL and was once deployed
+    as ``https://www.materialsdatafacility.org`` (the apex is canonical since
+    2026-11-18), while every subject already in the index is
+    ``https://materialsdatafacility.org/detail/...``. Canonicalizing keeps both
+    spellings pointing at one identity.
     """
     explicit = os.environ.get("SEARCH_SUBJECT_BASE")
     if explicit:

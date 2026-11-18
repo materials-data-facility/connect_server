@@ -8,8 +8,8 @@ Sends transactional emails for key curation lifecycle events:
 Configuration (environment variables):
   SES_FROM_EMAIL        Sender address (must be SES-verified)
   CURATOR_EMAILS        Comma-separated curator addresses for new-submission alerts
-  PORTAL_URL            Public dataset portal base URL  (e.g. https://www.materialsdatafacility.org)
-  CURATION_PORTAL_URL   Curation review page URL        (e.g. https://www.materialsdatafacility.org/curation)
+  PORTAL_URL            Public dataset portal base URL  (e.g. https://materialsdatafacility.org)
+  CURATION_PORTAL_URL   Curation review page URL        (e.g. https://materialsdatafacility.org/curation)
 """
 
 import logging
@@ -34,7 +34,7 @@ def _curator_emails() -> List[str]:
 
 
 def _portal_url() -> str:
-    return os.environ.get("PORTAL_URL", "https://www.materialsdatafacility.org").rstrip("/")
+    return os.environ.get("PORTAL_URL", "https://materialsdatafacility.org").rstrip("/")
 
 
 def _curation_url() -> str:

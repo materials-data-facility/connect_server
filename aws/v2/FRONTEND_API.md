@@ -360,7 +360,7 @@ to 600 characters on a word boundary (with a trailing `…`), and two extra bloc
     "citation_apa": "Levine, D., & Bhorkar, A. (2023). ABO2179 ... Materials Data Facility.",
     "link_health": {"status": "ok", "checked_at": "2026-09-04T02:11:00Z"},
     "urls": {
-      "landing": "https://www.materialsdatafacility.org/detail/levine_abo2179_database_v2.1?version=1.0",
+      "landing": "https://materialsdatafacility.org/detail/levine_abo2179_database_v2.1?version=1.0",
       "citation": "/citation/levine_abo2179_database_v2.1",
       "files": "/preview/levine_abo2179_database_v2.1/files"
     },

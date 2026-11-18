@@ -215,7 +215,7 @@ def build_dataset_card(record: Dict[str, Any]) -> Dict[str, Any]:
 
 def _portal_base() -> str:
     """Public portal base URL — the same env var the notification emails use."""
-    return os.environ.get("PORTAL_URL", "https://www.materialsdatafacility.org").rstrip("/")
+    return os.environ.get("PORTAL_URL", "https://materialsdatafacility.org").rstrip("/")
 
 
 def _landing_url(source_id: Optional[str], version: Optional[str] = None) -> Optional[str]:
