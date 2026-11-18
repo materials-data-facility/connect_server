@@ -333,21 +333,61 @@ deploy_prod() {
 
     check_aws_identity
 
-    # Resolve Globus credentials from SSM
+    # Resolve the Globus confidential client from SSM.
+    #
+    # The client writes the search index and manages ACLs on the NCSA storage
+    # collection, so prod gets its own client (/mdf/prod/globus-client-*): a
+    # leaked staging secret must not be able to write the prod index. Prod never
+    # falls back to the shared client. Other environments use
+    # /mdf/<env>/globus-client-* when both exist, else the shared
+    # /mdf/globus-client-* that staging has always used.
     log "Resolving Globus credentials from SSM..."
-    local globus_id globus_secret
+    local globus_id globus_secret globus_source shared_globus_id
     globus_id=$(aws ssm get-parameter \
-        --name "/mdf/globus-client-id" \
-        --region "$REGION" \
-        --query 'Parameter.Value' --output text 2>/dev/null) \
-        || error "SSM parameter /mdf/globus-client-id not found. Create it first."
-    globus_secret=$(aws ssm get-parameter \
-        --name "/mdf/globus-client-secret" \
+        --name "/mdf/$env/globus-client-id" \
         --region "$REGION" \
         --with-decryption \
-        --query 'Parameter.Value' --output text 2>/dev/null) \
-        || error "SSM parameter /mdf/globus-client-secret not found. Create it first."
-    log "Globus credentials resolved from SSM"
+        --query 'Parameter.Value' --output text 2>/dev/null || echo "")
+    globus_secret=$(aws ssm get-parameter \
+        --name "/mdf/$env/globus-client-secret" \
+        --region "$REGION" \
+        --with-decryption \
+        --query 'Parameter.Value' --output text 2>/dev/null || echo "")
+    if [[ -n "$globus_id" && -n "$globus_secret" ]]; then
+        globus_source="/mdf/$env/globus-client-*"
+    elif [[ -n "$globus_id" || -n "$globus_secret" ]]; then
+        error "Only one of /mdf/$env/globus-client-id and /mdf/$env/globus-client-secret exists. Store both."
+    elif [[ "$env" == "prod" ]]; then
+        error "Prod needs its own Globus client: /mdf/prod/globus-client-id and /mdf/prod/globus-client-secret are missing.
+  Register a confidential client at https://app.globus.org/settings/developers, store both
+  parameters, and grant it write on the prod search index and the ACL manager role on the
+  NCSA collection. Prod never falls back to the shared /mdf/globus-client-*."
+    else
+        globus_id=$(aws ssm get-parameter \
+            --name "/mdf/globus-client-id" \
+            --region "$REGION" \
+            --query 'Parameter.Value' --output text 2>/dev/null) \
+            || error "SSM parameter /mdf/globus-client-id not found. Create it first."
+        globus_secret=$(aws ssm get-parameter \
+            --name "/mdf/globus-client-secret" \
+            --region "$REGION" \
+            --with-decryption \
+            --query 'Parameter.Value' --output text 2>/dev/null) \
+            || error "SSM parameter /mdf/globus-client-secret not found. Create it first."
+        globus_source="/mdf/globus-client-* (shared)"
+    fi
+    if [[ "$env" == "prod" ]]; then
+        # Storing the shared client under the prod names would pass every check
+        # above and quietly undo the separation.
+        shared_globus_id=$(aws ssm get-parameter \
+            --name "/mdf/globus-client-id" \
+            --region "$REGION" \
+            --query 'Parameter.Value' --output text 2>/dev/null || echo "")
+        if [[ -n "$shared_globus_id" && "$globus_id" == "$shared_globus_id" ]]; then
+            error "/mdf/prod/globus-client-id is the shared client ($shared_globus_id). Prod needs its own."
+        fi
+    fi
+    log "Globus credentials resolved from $globus_source (client $globus_id)"
 
     # Read base parameter_overrides from samconfig.toml up front so required
     # secrets can be validated against the resolved configuration before we

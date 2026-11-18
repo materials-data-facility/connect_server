@@ -477,13 +477,17 @@ curl https://YOUR_API_URL/health
 
 ## SSM Parameters
 
-DataCite parameters are namespaced by environment (`/mdf/{env}/...`); the Globus app
-credentials are shared across environments.
+DataCite parameters are namespaced by environment (`/mdf/{env}/...`). Prod has its own
+Globus app (`/mdf/prod/globus-client-*`) and never falls back to the shared one, so a leaked
+staging secret cannot write the prod index; other environments use `/mdf/{env}/globus-client-*`
+when both exist, else the shared `/mdf/globus-client-*`.
 
 | Parameter | Required for | Description |
 |-----------|-------------|-------------|
-| `/mdf/globus-client-id` | staging, prod | Globus confidential app client ID |
-| `/mdf/globus-client-secret` | staging, prod | Globus confidential app client secret |
+| `/mdf/prod/globus-client-id` | prod (**required**; must differ from the shared client) | Prod Globus confidential app client ID |
+| `/mdf/prod/globus-client-secret` | prod (**required**) | Prod Globus confidential app client secret |
+| `/mdf/globus-client-id` | staging, dev (unless `/mdf/{env}/globus-client-*` exist) | Shared Globus confidential app client ID |
+| `/mdf/globus-client-secret` | staging, dev (unless `/mdf/{env}/globus-client-*` exist) | Shared Globus confidential app client secret |
 | `/mdf/{env}/datacite-username` | staging, prod (**required** when `UseMockDatacite=false`) | DataCite repository ID |
 | `/mdf/{env}/datacite-password` | staging, prod (**required** when `UseMockDatacite=false`) | DataCite repository password |
 | `/mdf/{env}/datacite-api-url` | optional | Overrides samconfig (`https://api.datacite.org` for real DOIs) |

@@ -36,7 +36,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-from v2.metadata import normalize_license
+from v2.metadata import dedupe_keywords, normalize_license
 from v2.submission_utils import (
     record_legacy_source_id,
     record_previous_version,
@@ -287,6 +287,9 @@ def _flat_content(content: Any) -> Dict[str, Any]:
     if not any(isinstance(block, dict) for block in (mdf, dc, data_block)):
         flat = dict(content)
         flat["authors"] = _author_names(flat.get("authors"))
+        if "keywords" in flat:
+            # Entries indexed before keywords were deduped carry repeats.
+            flat["keywords"] = dedupe_keywords(flat["keywords"])
         flat.pop("acl", None)
         return flat
 
@@ -301,7 +304,7 @@ def _flat_content(content: Any) -> Dict[str, Any]:
         "authors": _author_names(dc.get("creators")),
         "publisher": dc.get("publisher"),
         "description": dc.get("description") or "",
-        "keywords": dc.get("subjects") or [],
+        "keywords": dedupe_keywords(dc.get("subjects")),
         "publication_year": dc.get("year"),
         "license": dc.get("license") or None,
         "location": data_block.get("location"),

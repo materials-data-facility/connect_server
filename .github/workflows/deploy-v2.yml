@@ -27,7 +27,8 @@
 #
 # No other secrets are needed. Globus and DataCite credentials are NOT passed
 # in: aws/deploy.sh resolves them from SSM at deploy time
-# (/mdf/globus-client-id, /mdf/globus-client-secret,
+# (/mdf/<env>/globus-client-id and -secret, required for prod; other envs
+#  fall back to the shared /mdf/globus-client-id and -secret;
 #  /mdf/<env>/datacite-username, /mdf/<env>/datacite-password,
 #  /mdf/<env>/datacite-api-url, /mdf/<env>/datacite-prefix).
 #

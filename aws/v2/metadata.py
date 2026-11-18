@@ -17,7 +17,7 @@ import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 # ---------------------------------------------------------------------------
@@ -208,6 +208,32 @@ def normalize_license(raw: Any) -> Optional[str]:
     return _license_from_cc_name(value) or value
 
 
+def dedupe_keywords(raw: Any) -> List[str]:
+    """Keywords in first-seen order, each once, whitespace collapsed.
+
+    Repeats compare case-insensitively and keep the first spelling, so
+    ``["BCDI", "bcdi ", "BCDI"]`` becomes ``["BCDI"]``. Some v1 records list
+    every ``dc.subjects`` entry twice, and the converter copied that through.
+    DataCite-style ``{"subject": ...}`` entries are read as their subject.
+    Blanks and other non-strings are dropped; a non-list gives ``[]``.
+    """
+    if not isinstance(raw, (list, tuple)):
+        return []
+    seen = set()
+    out: List[str] = []
+    for item in raw:
+        if isinstance(item, dict):
+            item = item.get("subject")
+        if not isinstance(item, str):
+            continue
+        value = " ".join(item.split())
+        key = value.casefold()
+        if value and key not in seen:
+            seen.add(key)
+            out.append(value)
+    return out
+
+
 def license_display(license: Optional["License"]) -> Optional[str]:
     """The one license string the API emits for a record.
 
@@ -346,6 +372,16 @@ class DatasetMetadata(BaseModel):
                     "source": ext_src or "Unknown",
                 }
         return values
+
+    @field_validator("keywords", mode="before")
+    @classmethod
+    def _dedupe_keywords(cls, value):
+        # Runs on every load, so stored records come out clean on re-index
+        # without a backfill. None (and other non-lists) keep pydantic's own
+        # error rather than silently becoming [].
+        if isinstance(value, (list, tuple)):
+            return dedupe_keywords(value)
+        return value
 
     @property
     def external_doi(self) -> Optional[str]:
