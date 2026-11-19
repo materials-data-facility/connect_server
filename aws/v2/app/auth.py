@@ -193,9 +193,10 @@ async def get_auth(
     if not authorization:
         raise HTTPException(status_code=401, detail="Missing Authorization header")
 
-    token = authorization.replace("Bearer ", "")
-    if not token:
+    scheme, sep, raw_token = authorization.strip().partition(" ")
+    if not sep or scheme.lower() != "bearer" or not raw_token.strip():
         raise HTTPException(status_code=401, detail="Missing Bearer token")
+    token = raw_token.strip()
 
     cached = _auth_cache_get(token, x_groups_token)
     if cached is not None:
@@ -289,6 +290,7 @@ async def get_auth(
             except Exception:
                 logger.warning("Failed dependent token exchange for groups", exc_info=True)
 
+        groups_fetch_failed = False
         if groups_token:
             try:
                 groups_client = globus_sdk.GroupsClient(
@@ -297,6 +299,7 @@ async def get_auth(
                 groups = list(groups_client.get_my_groups())
             except Exception:
                 groups = []
+                groups_fetch_failed = True
                 logger.warning("Failed to fetch group memberships", exc_info=True)
             # Bind the Groups token to the bearer identity. The header is
             # caller-supplied, so without this check any authenticated caller
@@ -325,7 +328,10 @@ async def get_auth(
             group_info=group_info,
             dependent_token=dependent_token,
         )
-        _auth_cache_put(token, ctx, x_groups_token)
+        # Never cache a degraded empty-groups result from a transient Groups
+        # API outage for 5 minutes; fail closed for this request and retry next time.
+        if not groups_fetch_failed:
+            _auth_cache_put(token, ctx, x_groups_token)
         return ctx
     except HTTPException:
         raise
@@ -352,8 +358,16 @@ async def get_optional_auth(
 
 
 def is_curator(auth: AuthContext) -> bool:
-    curator_user_ids = set(os.environ.get("CURATOR_USER_IDS", "").split(",")) - {""}
-    curator_group_ids = set(os.environ.get("CURATOR_GROUP_IDS", "").split(",")) - {""}
+    curator_user_ids = {
+        entry.strip()
+        for entry in os.environ.get("CURATOR_USER_IDS", "").split(",")
+        if entry.strip()
+    }
+    curator_group_ids = {
+        entry.strip()
+        for entry in os.environ.get("CURATOR_GROUP_IDS", "").split(",")
+        if entry.strip()
+    }
 
     if auth.user_id in curator_user_ids:
         return True
@@ -362,7 +376,11 @@ def is_curator(auth: AuthContext) -> bool:
     if user_groups & curator_group_ids:
         return True
 
-    if os.environ.get("ALLOW_ALL_CURATORS", "").lower() in ("true", "1", "yes"):
+    if (
+        get_auth_mode() == "dev"
+        and _allow_local_dev_auth()
+        and os.environ.get("ALLOW_ALL_CURATORS", "").strip().lower() in ("true", "1", "yes")
+    ):
         return True
 
     return False
@@ -374,9 +392,9 @@ def _is_curator(auth: AuthContext) -> bool:
 
 
 def ensure_submission_owner_or_curator(auth: AuthContext, submission: Dict[str, Any]) -> None:
-    """Only the submitter (or a curator) may mutate a submission."""
+    """Only the submitter (or a linked identity) or a curator may mutate a submission."""
     owner_id = submission.get("user_id")
-    if owner_id and owner_id == auth.user_id:
+    if owner_id and owner_id in _caller_identity_ids(auth):
         return
     if is_curator(auth):
         return
@@ -464,9 +482,9 @@ def can_view_dataset(auth: Optional[AuthContext], record: Optional[Dict[str, Any
 
 
 def ensure_stream_owner_or_curator(auth: AuthContext, stream: Dict[str, Any]) -> None:
-    """Only the stream owner (or a curator) may mutate/view a stream."""
+    """Only the stream owner (or a linked identity) or a curator may mutate/view a stream."""
     owner_id = stream.get("user_id")
-    if owner_id and owner_id == auth.user_id:
+    if owner_id and owner_id in _caller_identity_ids(auth):
         return
     if is_curator(auth):
         return

@@ -16,8 +16,31 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+def validate_download_url(url: Optional[str]) -> Optional[str]:
+    """Validate that a download_url uses https:// with a non-empty hostname.
+
+    Returns the stripped URL (or None if omitted/None), raising ValueError on
+    any disallowed scheme (e.g. javascript:, data:, vbscript:, http:, file:)
+    or malformed URL.
+    """
+    if url is None:
+        return None
+    if not isinstance(url, str):
+        raise ValueError("download_url must be a string")
+    value = url.strip()
+    if not value:
+        raise ValueError("download_url cannot be empty")
+    if any(ord(ch) < 32 or ch.isspace() for ch in value):
+        raise ValueError("download_url must not contain whitespace or control characters")
+    parsed = urlparse(value)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        raise ValueError("download_url must be a valid https:// URL")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -735,7 +758,7 @@ def migrate_v1_payload(old: dict) -> dict:
         result["methods"] = instr if isinstance(instr, list) else [str(instr)]
     if mdf.get("facility"):
         result["facility"] = mdf["facility"]
-    if mdf.get("acl"):
+    if "acl" in mdf and mdf["acl"] is not None:
         result["acl"] = mdf["acl"]
     # Dataset identity goes to TOP-LEVEL fields, not into extensions (N4).
     # extensions is user metadata and is deep-merged wholesale on edit, so

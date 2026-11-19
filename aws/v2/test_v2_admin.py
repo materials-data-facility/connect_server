@@ -246,7 +246,8 @@ class TestStatsSyncBlock:
         assert sync["last_report"] is None
         assert sync["lock"] is None
         assert sync["running"] is False
-        assert "NoCredentialsError" in sync["error"]
+        assert sync["error"] == "Sync state unavailable"
+        assert "NoCredentialsError" not in sync["error"]
 
     def test_malformed_report_json_does_not_500(self, env, monkeypatch):
         _fake_ssm(
@@ -453,7 +454,7 @@ class TestTriggerSync:
         body = resp.json()
         assert body["detail"] == "failed to trigger sync workflow"
         assert body["upstream_status"] == 404
-        assert "Not Found" in body["upstream_body"]
+        assert "upstream_body" not in body
 
     def test_502_on_network_failure(self, env, monkeypatch):
         _configure_trigger(monkeypatch)
@@ -465,7 +466,7 @@ class TestTriggerSync:
         assert resp.status_code == 502
         body = resp.json()
         assert body["upstream_status"] is None
-        assert "ConnectTimeout" in body["upstream_body"]
+        assert "upstream_body" not in body
 
     def test_ssm_unavailable_still_allows_trigger(self, env, monkeypatch):
         """No lock visibility must not become a hard block on triggering."""
@@ -590,7 +591,10 @@ class TestLinkHealthRoutes:
         monkeypatch.setattr(async_jobs, "enqueue_link_health_sweep_job", boom)
         resp = TestClient(app).post("/admin/link-health/run", headers=CURATOR_HEADERS)
         assert resp.status_code == 200, resp.text
-        assert resp.json() == {"success": False, "error": "queue unavailable"}
+        assert resp.json() == {
+            "success": False,
+            "error": "Failed to enqueue link health sweep job",
+        }
 
     def test_summary_envelope_on_an_empty_corpus(self, env):
         body = TestClient(app).get(

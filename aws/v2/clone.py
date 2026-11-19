@@ -9,13 +9,34 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
 from v2.storage import get_storage_backend
 from v2.storage.globus_https import load_cached_token
 from v2.stream_store import get_stream_store
+
+MAX_REDIRECT_HOPS = 3
+
+
+def _safe_dest_path(base_dir: Path, rel_path: str) -> Path:
+    """Resolve ``rel_path`` strictly beneath ``base_dir``, blocking traversal."""
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        raise ValueError("Destination filename/path must be a non-empty string")
+    if "\x00" in rel_path:
+        raise ValueError("Destination path contains null byte")
+    normalized = rel_path.replace("\\", "/")
+    if normalized.startswith("/") or (len(normalized) >= 2 and normalized[1] == ":"):
+        raise ValueError(f"Absolute destination path not allowed: {rel_path!r}")
+    parts = [p for p in normalized.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"Path traversal not allowed in destination path: {rel_path!r}")
+    base_resolved = base_dir.resolve()
+    candidate = (base_resolved / Path(*parts)).resolve()
+    if candidate == base_resolved or not candidate.is_relative_to(base_resolved):
+        raise ValueError(f"Destination path escapes target directory: {rel_path!r}")
+    return candidate
 
 
 class StreamCloner:
@@ -37,7 +58,9 @@ class StreamCloner:
         self.dest_dir = Path(dest_dir)
         self.token = token or load_cached_token()
         self.verbose = verbose
-        self._client = httpx.Client(timeout=60.0, follow_redirects=True)
+        # Never auto-follow redirects with a bearer token attached; validate
+        # every redirect hop manually in _download_globus().
+        self._client = httpx.Client(timeout=60.0, follow_redirects=False)
 
     def log(self, msg: str):
         """Print message if verbose."""
@@ -69,8 +92,9 @@ class StreamCloner:
         if not stream:
             raise ValueError(f"Stream not found: {stream_id}")
 
-        # Create destination directory
-        stream_dir = self.dest_dir / stream_id
+        # Create destination directory (confined strictly beneath self.dest_dir)
+        self.dest_dir.mkdir(parents=True, exist_ok=True)
+        stream_dir = _safe_dest_path(self.dest_dir, stream_id)
         stream_dir.mkdir(parents=True, exist_ok=True)
 
         self.log(f"Cloning stream: {stream_id}")
@@ -100,7 +124,8 @@ class StreamCloner:
 
         for file_meta in files:
             try:
-                local_path = stream_dir / file_meta.filename
+                local_path = _safe_dest_path(stream_dir, file_meta.filename)
+                local_path.parent.mkdir(parents=True, exist_ok=True)
                 self.log(f"  Downloading: {file_meta.filename}")
 
                 # Get content from storage
@@ -145,15 +170,21 @@ class StreamCloner:
         }
 
     def _download_globus(self, url: str) -> Optional[bytes]:
-        """Download file from Globus HTTPS endpoint."""
+        """Download file from Globus HTTPS endpoint, validating every redirect hop."""
         if not self.token:
             raise ValueError("No Globus token available. Run test_globus_upload.py to authenticate.")
-        self._validate_globus_url(url)
 
         headers = {"Authorization": f"Bearer {self.token}"}
-        response = self._client.get(url, headers=headers)
-        response.raise_for_status()
-        return response.content
+        current = url
+        for _ in range(MAX_REDIRECT_HOPS + 1):
+            self._validate_globus_url(current)
+            response = self._client.get(current, headers=headers, follow_redirects=False)
+            if response.status_code in (301, 302, 303, 307, 308) and response.headers.get("location"):
+                current = urljoin(current, response.headers["location"])
+                continue
+            response.raise_for_status()
+            return response.content
+        raise ValueError("Too many redirects while downloading from Globus HTTPS")
 
     def _validate_globus_url(self, url: str) -> None:
         parsed = urlparse(url)
@@ -185,7 +216,8 @@ class StreamCloner:
             filename = url.rsplit("/", 1)[-1]
 
         self.dest_dir.mkdir(parents=True, exist_ok=True)
-        local_path = self.dest_dir / filename
+        local_path = _safe_dest_path(self.dest_dir, filename)
+        local_path.parent.mkdir(parents=True, exist_ok=True)
 
         self.log(f"Downloading: {url}")
         self.log(f"  To: {local_path}")

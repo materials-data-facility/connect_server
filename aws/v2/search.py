@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import HTTPException
 
 from v2.metadata import license_display, parse_metadata
-from v2.submission_utils import dataset_mdata_dict, resolve_record_acl
+from v2.submission_utils import dataset_mdata_dict, latest_version, resolve_record_acl
 from v2.store import get_store
 from v2.stream_store import get_stream_store
 
@@ -109,9 +109,27 @@ def _record_recency(record: Dict[str, Any]) -> str:
     return ""
 
 
-def _is_searchable_dataset(record: Dict[str, Any]) -> bool:
-    """Only published datasets are eligible for public search fallback."""
-    return record.get("status") == "published"
+def _newest_published_per_dataset(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The newest *published* version of each dataset, one record per source_id.
+
+    Selected by version order rather than the ``latest`` flag: an update that is
+    still pending curation flips the published version to ``latest=False``
+    before it is approved, and the published version must stay searchable until
+    its successor is actually published. Superseded published versions are
+    never returned, so the fallback cannot surface stale metadata either.
+    """
+    by_source: Dict[str, List[Dict[str, Any]]] = {}
+    for record in records:
+        if record.get("status") != "published":
+            continue
+        by_source.setdefault(str(record.get("source_id") or ""), []).append(record)
+
+    newest: List[Dict[str, Any]] = []
+    for versions in by_source.values():
+        target = latest_version(versions)
+        chosen = next((r for r in versions if r.get("version") == target), None)
+        newest.append(chosen if chosen is not None else versions[-1])
+    return newest
 
 
 def dataset_is_public(record: Dict[str, Any]) -> bool:
@@ -340,9 +358,7 @@ def search_datasets(
     all_submissions = store.list_all(limit=SEARCH_MAX_DATASET_SCAN)
 
     results = []
-    for record in all_submissions:
-        if not _is_searchable_dataset(record):
-            continue
+    for record in _newest_published_per_dataset(all_submissions):
         # ACL parity with the Globus path: that index only returns a restricted
         # dataset to an identity in its visible_to list, so this unauthenticated
         # fallback must not surface non-public datasets either.

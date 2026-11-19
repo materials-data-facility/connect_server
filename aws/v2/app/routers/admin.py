@@ -162,7 +162,7 @@ def _read_sync_state() -> dict:
         raw_lock = _get_ssm_param(SYNC_LOCK_PARAM.format(env=env))
     except SsmUnavailable as exc:
         logger.info("Sync state unavailable: %s", exc)
-        state["error"] = str(exc)
+        state["error"] = "Sync state unavailable"
         return state
 
     report = _parse_json_param(raw_report, "report")
@@ -272,14 +272,17 @@ async def trigger_sync(
 
     if status_code != 204:
         logger.warning(
-            "GitHub workflow dispatch for %s/%s failed (status=%s)", repo, workflow, status_code
+            "GitHub workflow dispatch for %s/%s failed (status=%s body=%s)",
+            repo,
+            workflow,
+            status_code,
+            (body or "")[:500],
         )
         return JSONResponse(
             status_code=502,
             content={
                 "detail": "failed to trigger sync workflow",
                 "upstream_status": status_code,
-                "upstream_body": body[:500],
                 "workflow": workflow,
             },
         )
@@ -358,9 +361,9 @@ async def embedding_status(
     for sub in all_submissions:
         if sub.get("status") != "published":
             continue
-        total_published += 1
         if dataset_mdata_dict(sub).get("latest") is False:
             continue
+        total_published += 1
         emb = sub.get("title_description_embedding")
         model = sub.get("embedding_model") or ""
         if emb:
@@ -421,9 +424,9 @@ async def rebuild_embeddings(
             limit=params.limit,
             build_snapshot=params.build_snapshot,
         )
-    except Exception as exc:
+    except Exception:
         logger.exception("Failed to enqueue dispatch embedding rebuild job")
-        return {"success": False, "error": str(exc)}
+        return {"success": False, "error": "Failed to enqueue embedding rebuild job"}
 
     return {
         "success": True,
@@ -452,9 +455,9 @@ async def rebuild_snapshot_only(
 
     try:
         job = enqueue_snapshot_build_job()
-    except Exception as exc:
+    except Exception:
         logger.exception("Failed to enqueue snapshot build job")
-        return {"success": False, "error": str(exc)}
+        return {"success": False, "error": "Failed to enqueue embedding snapshot build job"}
 
     return {
         "success": True,
@@ -494,9 +497,9 @@ async def run_link_health_sweep(
 
     try:
         sweep_job = enqueue_link_health_sweep_job(force=params.force, limit=params.limit)
-    except Exception as exc:
+    except Exception:
         logger.exception("Failed to enqueue link health sweep job")
-        return {"success": False, "error": str(exc)}
+        return {"success": False, "error": "Failed to enqueue link health sweep job"}
 
     return {
         "success": True,

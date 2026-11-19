@@ -104,7 +104,7 @@ def _inline_job_error(job_type: str, exc: Exception) -> Exception:
     a failed dependency (DataCite, Globus Search, ...) is a 502, not a 500. If
     FastAPI is unavailable (pure worker context) the original exception is kept.
     """
-    detail = f"Async job '{job_type}' failed: {exc}"
+    detail = f"Async job '{job_type}' failed"
     try:
         from fastapi import HTTPException
     except Exception:  # pragma: no cover - fastapi is always present in the API
@@ -546,6 +546,14 @@ def _process_transfer_data(payload: Dict[str, Any]) -> Dict[str, Any]:
     if not submission:
         return {"success": False, "error": f"Submission not found: {source_id} v{version}"}
 
+    from v2.search import dataset_is_public
+    if not dataset_is_public(submission):
+        return {
+            "success": False,
+            "skipped": True,
+            "error": "Restricted datasets cannot be transferred to public /mdf_open/ storage",
+        }
+
     transfer_sources = extract_transfer_sources(data_sources)
     if not transfer_sources:
         return {"success": True, "message": "No external transfers needed"}
@@ -679,6 +687,70 @@ def _mark_prior_versions_not_latest(
             v_record["updated_at"] = _utc_now()
             store.upsert_submission(v_record)
             logger.info("Marked prior version %s v%s latest=false in the store", source_id, v)
+
+
+def _propagate_stricter_acl_on_publish(
+    store,
+    source_id: str,
+    current_version: str,
+    submission: Dict[str, Any],
+    all_versions: list,
+) -> bool:
+    """Propagate a stricter ACL on the newly published version to all prior versions.
+
+    Mirrors ``edit_metadata``'s retroactive ACL tightening for updates that go
+    through ``POST /submit (update=True) -> POST /curation/{id}/approve``.
+    Returns True if any prior published version was publicly visible and the
+    dataset is now non-public (so callers know to invalidate public indexes
+    and rebuild the embedding snapshot).
+    """
+    from v2.search import dataset_is_public
+    from v2.submission_utils import DEFAULT_ACL, normalize_acl, resolve_record_acl
+
+    new_acl = resolve_record_acl(submission)
+    if new_acl is None:
+        return False
+    new_norm = normalize_acl(new_acl)
+    if not new_norm or new_norm == list(DEFAULT_ACL):
+        return False
+
+    prior_versions = [
+        v_record
+        for v_record in (all_versions or [])
+        if v_record.get("version") and v_record.get("version") != current_version
+    ]
+    if not prior_versions:
+        return False
+
+    prior_published_was_public = any(
+        v_record.get("status") == "published" and dataset_is_public(v_record)
+        for v_record in prior_versions
+    )
+
+    any_stricter = False
+    for v_record in prior_versions:
+        prior_acl = resolve_record_acl(v_record)
+        prior_norm = normalize_acl(prior_acl) if prior_acl is not None else []
+        if prior_norm == list(DEFAULT_ACL) or bool(set(prior_norm) - set(new_norm)):
+            any_stricter = True
+            break
+
+    if any_stricter:
+        now = _utc_now()
+        for v_record in prior_versions:
+            v = v_record.get("version")
+            latest_copy = store.get_submission(source_id, v) or dict(v_record)
+            latest_copy["acl"] = list(new_norm)
+            latest_copy["updated_at"] = now
+            store.upsert_submission(latest_copy)
+        logger.info(
+            "Retroactively propagated restricted ACL from %s v%s to %d prior version(s)",
+            source_id,
+            current_version,
+            len(prior_versions),
+        )
+
+    return prior_published_was_public and not dataset_is_public(submission)
 
 
 def _publish_doi_step(
@@ -1009,7 +1081,7 @@ def _publish_under_lock(store, source_id: str, version: str, mint_doi: bool) -> 
         search_wait = _publish_search_wait_seconds()
         assert search_wait >= MIN_PUBLISH_SEARCH_WAIT_SECONDS
         try:
-            search_client = get_search_client()
+            search_client = get_search_client(test_mode=bool(submission.get("test", False)))
             search_result = search_client.ingest(
                 submission,
                 version_count=len(all_versions),
@@ -1081,6 +1153,38 @@ def _publish_under_lock(store, source_id: str, version: str, mint_doi: bool) -> 
     submission.pop("publish_error_at", None)
     store.upsert_submission(submission)
 
+    # Step 4b (S1): If this newly published version tightens ACL relative to
+    # prior versions (e.g. POST /submit update=True with restricted acl ->
+    # curator approve), retroactively propagate the stricter ACL to all prior
+    # versions and refresh public author/embedding indexes if it was public.
+    if owns_entry and len(all_versions) > 1:
+        try:
+            became_non_public = _propagate_stricter_acl_on_publish(
+                store, source_id, version, submission, all_versions,
+            )
+            if became_non_public:
+                from v2.search import invalidate_author_index
+
+                try:
+                    invalidate_author_index()
+                except Exception:
+                    logger.warning(
+                        "Failed to invalidate author index for %s after ACL restriction",
+                        source_id, exc_info=True,
+                    )
+                try:
+                    enqueue_snapshot_build_job()
+                except Exception:
+                    logger.warning(
+                        "Failed to enqueue embedding snapshot rebuild for %s after ACL restriction",
+                        source_id, exc_info=True,
+                    )
+        except Exception:
+            logger.warning(
+                "Failed to propagate stricter ACL to prior versions for %s",
+                source_id, exc_info=True,
+            )
+
     # Notify submitter their dataset is live — only on the transition into
     # published, so a redelivered job does not re-email them.
     if not was_published:
@@ -1090,12 +1194,20 @@ def _publish_under_lock(store, source_id: str, version: str, mint_doi: bool) -> 
         except Exception:
             logger.warning("Failed to send approval email for %s", source_id, exc_info=True)
 
-    # Step 5: kick off embedding generation (non-blocking for publish)
-    try:
-        emb_result = enqueue_embedding_job(source_id, version)
-        result["embedding_enqueue"] = emb_result
-    except Exception:
-        logger.warning("Failed to enqueue embedding job for %s", source_id, exc_info=True)
+    # Step 5: kick off embedding generation for public datasets only (non-blocking)
+    from v2.search import dataset_is_public
+
+    if dataset_is_public(submission):
+        try:
+            emb_result = enqueue_embedding_job(source_id, version)
+            result["embedding_enqueue"] = emb_result
+        except Exception:
+            logger.warning("Failed to enqueue embedding job for %s", source_id, exc_info=True)
+    else:
+        result["embedding_enqueue"] = {
+            "skipped": True,
+            "reason": "embeddings are not generated for restricted datasets",
+        }
 
     result["success"] = True
     result["status"] = "published"
@@ -1112,6 +1224,7 @@ def _process_generate_embedding(payload: Dict[str, Any]) -> Dict[str, Any]:
         embed_text,
     )
     from v2.metadata import parse_metadata
+    from v2.search import dataset_is_public
     from v2.store import get_store
 
     source_id = payload["source_id"]
@@ -1121,6 +1234,15 @@ def _process_generate_embedding(payload: Dict[str, Any]) -> Dict[str, Any]:
     submission = store.get_submission(source_id, version)
     if not submission:
         return {"success": False, "error": f"Submission not found: {source_id} v{version}"}
+
+    if not dataset_is_public(submission):
+        return {
+            "success": True,
+            "skipped": True,
+            "source_id": source_id,
+            "version": version,
+            "reason": "embeddings are not generated for restricted datasets",
+        }
 
     meta = parse_metadata(submission)
     text = build_embedding_text(meta)
@@ -1189,8 +1311,13 @@ SNAPSHOT_MAX_STALLED_WAITS = 3
 
 
 def _embedding_selected(sub: Dict[str, Any]) -> bool:
-    return (sub.get("status") == "published"
-            and dataset_mdata_dict(sub).get("latest") is not False)
+    from v2.search import dataset_is_public
+
+    return (
+        sub.get("status") == "published"
+        and dataset_mdata_dict(sub).get("latest") is not False
+        and dataset_is_public(sub)
+    )
 
 
 def _embedding_current(sub: Dict[str, Any]) -> bool:

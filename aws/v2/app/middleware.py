@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -13,8 +14,65 @@ from starlette.responses import JSONResponse
 
 logger = logging.getLogger(__name__)
 
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
 _RATE_LIMIT_STATE: Dict[str, Deque[float]] = defaultdict(deque)
 _RATE_LOCK = threading.Lock()
+
+# Known top-level route prefixes for per-actor rate-limit bucketing. Any path
+# outside this set collapses to "other" so rotating bogus path segments cannot
+# bypass rate limits or grow _RATE_LIMIT_STATE unboundedly.
+_KNOWN_ROUTE_BUCKETS = frozenset({
+    "submit",
+    "submissions",
+    "status",
+    "versions",
+    "stats",
+    "search",
+    "embed",
+    "datasets",
+    "card",
+    "detail",
+    "citation",
+    "preview",
+    "curation",
+    "admin",
+    "auth",
+    "stream",
+})
+
+
+def _rate_limit_max_keys() -> int:
+    return max(100, _env_int("RATE_LIMIT_MAX_KEYS", 10_000))
+
+
+def _route_bucket(path: str) -> str:
+    segment = path.split("/", 2)[1] if path.startswith("/") else path
+    if segment in _KNOWN_ROUTE_BUCKETS:
+        return segment
+    return "other"
+
+
+def _prune_rate_limit_state_locked(cutoff: float, max_keys: int) -> None:
+    """Evict expired (and if still over budget, oldest) rate-limit keys.
+
+    Must be called while holding ``_RATE_LOCK``.
+    """
+    stale_keys = [
+        k for k, dq in _RATE_LIMIT_STATE.items() if not dq or dq[-1] <= cutoff
+    ]
+    for k in stale_keys:
+        _RATE_LIMIT_STATE.pop(k, None)
+
+    if len(_RATE_LIMIT_STATE) >= max_keys:
+        # Evict the oldest-seen 25% (at least 1 key) to bound memory strictly.
+        to_drop = max(1, max_keys // 4)
+        oldest = sorted(
+            _RATE_LIMIT_STATE.keys(),
+            key=lambda k: _RATE_LIMIT_STATE[k][-1] if _RATE_LIMIT_STATE[k] else 0.0,
+        )[:to_drop]
+        for k in oldest:
+            _RATE_LIMIT_STATE.pop(k, None)
 
 
 def reset_middleware_state() -> None:
@@ -94,7 +152,10 @@ def _check_rate_limit(key: str, limit: int, window_sec: int) -> Tuple[bool, int]
         return True, 0
     now = time.monotonic()
     cutoff = now - window_sec
+    max_keys = _rate_limit_max_keys()
     with _RATE_LOCK:
+        if key not in _RATE_LIMIT_STATE and len(_RATE_LIMIT_STATE) >= max_keys:
+            _prune_rate_limit_state_locked(cutoff, max_keys)
         bucket = _RATE_LIMIT_STATE[key]
         while bucket and bucket[0] <= cutoff:
             bucket.popleft()
@@ -108,7 +169,12 @@ def _check_rate_limit(key: str, limit: int, window_sec: int) -> Tuple[bool, int]
 def configure_app_middleware(app: FastAPI) -> None:
     @app.middleware("http")
     async def security_and_logging_middleware(request: Request, call_next):
-        request_id = request.headers.get("x-request-id") or str(uuid.uuid4())
+        raw_request_id = (request.headers.get("x-request-id") or "").strip()
+        request_id = (
+            raw_request_id
+            if _REQUEST_ID_RE.fullmatch(raw_request_id)
+            else str(uuid.uuid4())
+        )
         request.state.request_id = request_id
         method = request.method.upper()
         path = request.url.path
@@ -146,10 +212,11 @@ def configure_app_middleware(app: FastAPI) -> None:
 
             actor = _actor_key(request)
             limit = _request_limit_for_path(path)
-            route_key = path.split('/', 2)[1] if path.startswith('/') else path
-            # Per-IP ceiling first (defeats bearer-rotation), then per-actor.
+            route_key = _route_bucket(path)
+            # Per-IP ceiling first (independent of path, defeating both
+            # bearer-rotation and bogus-path-prefix rotation), then per-actor.
             allowed, retry_after = _check_rate_limit(
-                key=f"{_ip_key(request)}:{route_key}",
+                key=_ip_key(request),
                 limit=_ip_limit_per_min(),
                 window_sec=_rate_limit_window_seconds(),
             )

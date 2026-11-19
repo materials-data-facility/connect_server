@@ -7,13 +7,20 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
-from v2.async_jobs import dispatch_publish_job, enqueue_profile_job, enqueue_transfer_job
+from v2.async_jobs import (
+    dispatch_publish_job,
+    enqueue_profile_job,
+    enqueue_snapshot_build_job,
+    enqueue_transfer_job,
+)
 from v2.dataset_card import build_dataset_card
 from v2.transfer import check_transfer_status, cleanup_transfer_acl
 from v2.app.auth import (
+    _caller_identity_ids,
     can_view_dataset,
+    ensure_stream_owner_or_curator,
     ensure_submission_owner_or_curator,
     get_auth,
     get_optional_auth,
@@ -33,7 +40,7 @@ from v2.app.models import (
 )
 from v2.config import DEFAULT_ORGANIZATION
 from v2.email_utils import notify_curators_new_submission
-from v2.metadata import DatasetMetadata, migrate_v1_payload
+from v2.metadata import DatasetMetadata, migrate_v1_payload, validate_download_url
 from v2.store import (
     PublishLockUnavailable,
     SubmissionStore,
@@ -48,6 +55,7 @@ from v2.submission_utils import (
     generate_source_id,
     increment_version,
     latest_version,
+    normalize_acl,
     record_previous_version,
     record_root_version,
     reserved_extension_keys,
@@ -78,12 +86,28 @@ _UUID_RE = re.compile(
 )
 
 
+_STREAM_ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+
+
 def _validate_data_sources(data_sources: List[str]) -> List[str]:
-    """Validate data source URL formats. Returns list of error messages."""
+    """Validate data source URL formats against a strict scheme allowlist.
+
+    Allowed schemes: ``https://``, ``globus://``, and ``stream://`` (ownership
+    of ``stream://`` targets is checked separately before storage/profiling).
+    Disallowed schemes (``javascript:``, ``data:``, ``vbscript:``, ``http:``,
+    ``file:``, bare paths, etc.) are rejected.
+    """
     errors: List[str] = []
     for i, src in enumerate(data_sources):
-        if src.startswith("globus://"):
-            # Must have UUID-like segment and non-empty path
+        if not isinstance(src, str) or not src.strip():
+            errors.append(f"data_sources[{i}]: URL must be a non-empty string")
+            continue
+        if any(ord(ch) < 32 for ch in src):
+            errors.append(f"data_sources[{i}]: URL contains control characters")
+            continue
+        lowered = src.lower()
+        if lowered.startswith("globus://"):
+            # Must have UUID-like segment and non-empty path without '..' segments
             rest = src[len("globus://"):]
             slash_idx = rest.find("/")
             if slash_idx <= 0:
@@ -95,16 +119,123 @@ def _validate_data_sources(data_sources: List[str]) -> List[str]:
                 errors.append(f"data_sources[{i}]: globus:// URI has invalid collection UUID: {collection_id}")
             if not path or path == "/":
                 errors.append(f"data_sources[{i}]: globus:// URI has empty path")
-        elif src.startswith("https://") or src.startswith("http://"):
+            elif any(seg == ".." for seg in path.replace("\\", "/").split("/")):
+                errors.append(f"data_sources[{i}]: globus:// URI path must not contain '..' segments")
+        elif lowered.startswith("https://"):
+            if any(ch.isspace() for ch in src):
+                errors.append(f"data_sources[{i}]: malformed URL (whitespace not allowed): {src}")
+                continue
             parsed = urlparse(src)
             if not parsed.hostname:
                 errors.append(f"data_sources[{i}]: malformed URL (no hostname): {src}")
-        elif src.startswith("stream://"):
+        elif lowered.startswith("stream://"):
             stream_id = src[len("stream://"):]
             if not stream_id.strip():
                 errors.append(f"data_sources[{i}]: stream:// URI has empty ID")
-        # Other formats (absolute paths, etc.) pass through
+            elif (
+                stream_id in (".", "..")
+                or stream_id.startswith(".")
+                or ".." in stream_id
+                or not _STREAM_ID_RE.fullmatch(stream_id)
+            ):
+                errors.append(f"data_sources[{i}]: stream:// URI has invalid ID: {stream_id}")
+        else:
+            errors.append(
+                f"data_sources[{i}]: unsupported URI scheme "
+                f"(allowed: https://, globus://, stream://): {src}"
+            )
     return errors
+
+
+def _validate_optional_urls(
+    download_url: Optional[str] = None,
+    external: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Enforce URL scheme rules for download_url (https:// only) and external.url."""
+    if download_url is not None:
+        try:
+            validate_download_url(download_url)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+    if isinstance(external, dict) and external.get("url") is not None:
+        ext_url = str(external["url"]).strip()
+        if ext_url:
+            if any(ord(ch) < 32 or ch.isspace() for ch in ext_url):
+                raise HTTPException(400, "external.url must not contain whitespace or control characters")
+            parsed = urlparse(ext_url)
+            if parsed.scheme.lower() not in ("https", "http") or not parsed.hostname:
+                raise HTTPException(400, "external.url must be a valid https:// or http:// URL")
+
+
+def _authorize_stream_sources(auth: AuthContext, data_sources: List[str]) -> None:
+    """Verify the caller owns (or curates) every stream:// URI referenced."""
+    stream_ids = [
+        src[len("stream://"):].strip()
+        for src in data_sources
+        if isinstance(src, str) and src.lower().startswith("stream://")
+    ]
+    if not stream_ids:
+        return
+    from v2.stream_store import get_stream_store
+
+    stream_store = get_stream_store()
+    for stream_id in stream_ids:
+        stream = stream_store.get_stream(stream_id)
+        if not stream:
+            raise HTTPException(404, f"Stream not found: {stream_id}")
+        ensure_stream_owner_or_curator(auth, stream)
+
+
+def _is_public_acl(acl: Optional[List[str]]) -> bool:
+    return normalize_acl(acl) == list(DEFAULT_ACL)
+
+
+def _is_stricter_acl(old_acl: Optional[List[str]], new_acl: List[str]) -> bool:
+    """True when ``new_acl`` narrows visibility relative to ``old_acl``."""
+    old_norm = normalize_acl(old_acl) if old_acl is not None else []
+    new_norm = normalize_acl(new_acl)
+    if new_norm == list(DEFAULT_ACL):
+        return False
+    if old_norm == list(DEFAULT_ACL):
+        return True
+    return bool(set(old_norm) - set(new_norm))
+
+
+def _propagate_acl_to_prior_versions(
+    store: SubmissionStore,
+    source_id: str,
+    exclude_version: str,
+    effective_acl: List[str],
+    now: str,
+) -> None:
+    """Retroactively apply a restricted ACL to all prior versions of ``source_id``."""
+    for prior in store.list_versions(source_id) or []:
+        if prior.get("version") == exclude_version:
+            continue
+        updated = dict(prior)
+        updated["acl"] = list(effective_acl)
+        updated["updated_at"] = now
+        store.upsert_submission(updated)
+
+
+def _refresh_public_indexes_after_visibility_change(source_id: str, reason: str) -> None:
+    """Drop stale in-process author links and schedule a public snapshot rebuild."""
+    try:
+        from v2.search import invalidate_author_index
+
+        invalidate_author_index()
+    except Exception:
+        logger.warning(
+            "Failed to invalidate author index for %s (%s)",
+            source_id, reason, exc_info=True,
+        )
+    try:
+        enqueue_snapshot_build_job()
+    except Exception:
+        logger.warning(
+            "Failed to enqueue embedding snapshot rebuild for %s (%s)",
+            source_id, reason, exc_info=True,
+        )
 
 
 def _is_v1_payload(metadata: dict) -> bool:
@@ -332,7 +463,7 @@ def ensure_dataset_update_permitted(
         return
 
     owner_id = root.get("user_id")
-    if owner_id and owner_id == auth.user_id:
+    if owner_id and owner_id in _caller_identity_ids(auth):
         return
     if is_curator(auth):
         return
@@ -545,6 +676,12 @@ async def edit_metadata(
                 400,
                 f"Invalid data_sources: {'; '.join(data_source_errors)}",
             )
+        _authorize_stream_sources(auth, data_sources)
+
+    _validate_optional_urls(
+        download_url=updates.get("download_url"),
+        external=updates.get("external"),
+    )
 
     existing_mdata = _parse_mdata(submission)
     # A license is one value, not a bag of independent keys: an edit replaces it
@@ -650,6 +787,25 @@ async def edit_metadata(
 
         store.put_submission(new_record)
 
+        # S1: When restricting ACL on a published dataset, retroactively
+        # propagate the stricter ACL to all prior versions so neither direct
+        # ?version= queries nor fallback reads can leak older public versions.
+        acl_became_stricter = acl_update is not None and _is_stricter_acl(existing_acl, effective_acl)
+        acl_became_non_public = (
+            acl_update is not None
+            and _is_public_acl(existing_acl)
+            and not _is_public_acl(effective_acl)
+        )
+        if acl_became_stricter:
+            _propagate_acl_to_prior_versions(store, source_id, new_version, effective_acl, now)
+            if requires_curation:
+                # Re-ingest the currently published version with its tightened ACL
+                # immediately so Globus Search stops serving it publicly while the
+                # new version awaits curation.
+                _reconcile_search_after_removal(store, source_id, submission)
+        if acl_became_non_public:
+            _refresh_public_indexes_after_visibility_change(source_id, "acl_restricted")
+
         if requires_curation:
             try:
                 notify_curators_new_submission(new_record)
@@ -711,7 +867,7 @@ async def edit_metadata(
 @router.post("/submissions/{source_id}/withdraw")
 async def withdraw(
     source_id: str,
-    payload: WithdrawRequest,
+    payload: WithdrawRequest = Body(default_factory=WithdrawRequest),
     auth: AuthContext = Depends(get_auth),
     store: SubmissionStore = Depends(get_submission_store),
 ):
@@ -771,7 +927,7 @@ async def withdraw(
 @router.post("/submissions/{source_id}/resubmit")
 async def resubmit(
     source_id: str,
-    payload: ResubmitRequest,
+    payload: ResubmitRequest = Body(default_factory=ResubmitRequest),
     auth: AuthContext = Depends(get_auth),
     store: SubmissionStore = Depends(get_submission_store),
 ):
@@ -859,6 +1015,7 @@ async def delete_submission(
     search_reconcile = None
     if was_published:
         search_reconcile = _reconcile_search_after_removal(store, source_id, submission)
+        _refresh_public_indexes_after_visibility_change(source_id, "deleted")
 
     logger.info("Submission deleted source_id=%s version=%s by=%s reason=%s",
                 source_id, version, auth.user_id, payload.reason)
@@ -964,6 +1121,16 @@ async def version_diff(
 
     # Skip system/versioning fields from diff
     skip_fields = {"version", "latest", "previous_version", "root_version", "update", "test"}
+    privileged = _is_privileged(auth, from_record) and _is_privileged(auth, to_record)
+    if not privileged:
+        # Never expose ACL identities via diffs on un-backfilled records.
+        skip_fields.add("acl")
+        for mdata in (from_mdata, to_mdata):
+            mdf_blob = mdata.get("mdf")
+            if isinstance(mdf_blob, dict):
+                mdf_blob.pop("acl", None)
+                if not mdf_blob:
+                    mdata.pop("mdf", None)
 
     all_keys = (set(from_mdata.keys()) | set(to_mdata.keys())) - skip_fields
     added = {}
@@ -1064,6 +1231,11 @@ async def submit(
     data_source_errors = _validate_data_sources(flat.get("data_sources", []))
     if data_source_errors:
         raise HTTPException(400, f"Invalid data_sources: {'; '.join(data_source_errors)}")
+
+    _validate_optional_urls(
+        download_url=flat.get("download_url"),
+        external=flat.get("external"),
+    )
 
     if not flat.get("data_sources") and not metadata.get("update_metadata_only") and not flat.get("update"):
         raise HTTPException(400, "You must provide data_sources before submission")
@@ -1177,14 +1349,40 @@ async def submit(
         root_version_id = version
 
     # ACL is a top-level record attribute (v2.1 shape), not metadata. A submit
-    # carries full metadata, so an explicit acl wins; when the caller omits it
-    # on an *update* the prior version's visibility is inherited rather than
-    # silently reset to public.
-    acl = [str(entry) for entry in (flat.get("acl") or []) if entry]
-    if not acl and prior_record is not None:
-        acl = resolve_record_acl(prior_record) or list(DEFAULT_ACL)
-    if not acl:
+    # carries full metadata, so an explicit acl wins (and is strictly validated
+    # to prevent fail-open coercions of [], ["   "], or mixed ["public", uuid]);
+    # when the caller omits it on an *update* the prior version's visibility is
+    # inherited, failing closed (409) if the prior ACL is unreadable.
+    if "acl" in metadata and metadata["acl"] is not None:
+        acl = _validated_acl(flat.get("acl"))
+    elif prior_record is not None:
+        prior_acl = resolve_record_acl(prior_record)
+        if prior_acl is None:
+            raise HTTPException(
+                409,
+                "Cannot determine this dataset's access control list; "
+                "contact support before updating it",
+            )
+        acl = prior_acl
+    else:
         acl = list(DEFAULT_ACL)
+
+    # S6: Verify caller owns (or curates) any stream:// sources before storing
+    # or dispatching profile jobs.
+    data_sources = flat.get("data_sources", [])
+    _authorize_stream_sources(auth, data_sources)
+
+    # S4: Block external globus:// transfers to public /mdf_open/ storage for
+    # non-public datasets before persisting the submission.
+    from v2.transfer import extract_transfer_sources
+
+    transfer_sources = extract_transfer_sources(data_sources)
+    if transfer_sources and not _is_public_acl(acl):
+        raise HTTPException(
+            400,
+            "Restricted datasets cannot be transferred to public /mdf_open/ storage; "
+            "host restricted data on a private collection or use an https:// reference.",
+        )
 
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     record = {
@@ -1237,11 +1435,10 @@ async def submit(
     }
 
     # Profile jobs for stream-backed sources (inline or async queue depending on mode)
-    data_sources = flat.get("data_sources", [])
     profile_jobs = []
     for source in data_sources:
-        if source.startswith("stream://"):
-            stream_id = source.replace("stream://", "", 1)
+        if source.lower().startswith("stream://"):
+            stream_id = source[len("stream://"):].strip()
             try:
                 profile_jobs.append(enqueue_profile_job(source_id, version, stream_id))
             except Exception:
@@ -1249,10 +1446,7 @@ async def submit(
     if profile_jobs:
         response["profile_jobs"] = profile_jobs
 
-    # Transfer jobs for data on external Globus endpoints
-    from v2.transfer import NCSA_MDF_COLLECTION_UUID, extract_transfer_sources
-
-    transfer_sources = extract_transfer_sources(data_sources)
+    # Transfer jobs for data on external Globus endpoints (public datasets only)
     if transfer_sources:
         # Extract user's transfer token from dependent tokens
         user_transfer_token = _extract_dependent_transfer_token(auth)
@@ -1305,9 +1499,10 @@ async def list_versions(
         raise HTTPException(404, "Dataset not found")
 
     # If unauthenticated (or not owner/curator), only show published versions
+    caller_ids = _caller_identity_ids(auth)
     is_privileged = bool(
         auth and (
-            is_curator(auth) or any(v.get("user_id") == auth.user_id for v in versions)
+            is_curator(auth) or any(v.get("user_id") in caller_ids for v in versions)
         )
     )
     if not is_privileged:
@@ -1605,7 +1800,7 @@ async def list_submissions(
     organization: Optional[str] = Query(None),
     status: Optional[str] = Query(None),
     include_counts: bool = Query(False),
-    limit: Optional[int] = Query(50),
+    limit: int = Query(50, ge=1, le=500),
     start_key: Optional[str] = Query(None),
     auth: AuthContext = Depends(get_auth),
     store: SubmissionStore = Depends(get_submission_store),
@@ -1614,24 +1809,23 @@ async def list_submissions(
     if not user_id:
         raise HTTPException(400, "Missing user identity")
 
-    try:
-        limit = int(limit) if limit else 50
-    except Exception:
-        limit = 50
-
     # Parse status filter
     status_filter = set()
     if status:
         status_filter = {s.strip() for s in status.split(",") if s.strip()}
 
-    # When include_counts is requested, fetch a larger batch to compute counts
-    # across the whole listing. That batch is then paginated in-process, so its
-    # cursor is a plain offset into the batch rather than a store cursor.
-    fetch_limit = max(limit, COUNTS_SCAN_LIMIT) if include_counts else limit
-
+    # When include_counts is requested — or when the caller sends back a
+    # self-describing counts_offset cursor on a subsequent page with
+    # include_counts=False — fetch the batch and paginate it in-process so a
+    # {"counts_offset": N} cursor is never forwarded to DynamoDB/SQLite.
     parsed_key = parse_pagination_key(start_key)
+    is_counts_cursor = isinstance(parsed_key, dict) and COUNTS_CURSOR_FIELD in parsed_key
+    use_counts_paging = include_counts or is_counts_cursor
+
+    fetch_limit = max(limit, COUNTS_SCAN_LIMIT) if use_counts_paging else limit
+
     counts_offset = 0
-    if include_counts:
+    if use_counts_paging:
         try:
             counts_offset = max(0, int((parsed_key or {}).get(COUNTS_CURSOR_FIELD) or 0))
         except (TypeError, ValueError):
@@ -1668,12 +1862,10 @@ async def list_submissions(
 
     # Apply pagination limit after filtering.
     #
-    # In counts mode the page is carved out of the in-memory batch, so the
-    # cursor has to be an offset into that batch. Previously this branch threw
-    # ``last_key`` away unconditionally, which is why GET /submissions answered
-    # ``next_key: null`` even when ``limit`` had clearly truncated the result
-    # (limit=2 over 19 rows) — page 2 was unreachable.
-    if include_counts:
+    # In counts mode (or when resuming a counts_offset cursor) the page is
+    # carved out of the in-memory batch, so the cursor is an offset into that
+    # batch.
+    if use_counts_paging:
         page = items[counts_offset:counts_offset + limit]
         has_more = len(items) > counts_offset + limit
         items = page

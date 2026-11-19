@@ -215,6 +215,18 @@ class TestDataSourceValidation:
         assert resp.status_code == 200
 
     def test_valid_stream_uri(self, env):
+        from v2.stream_store import get_stream_store
+
+        get_stream_store().create_stream(
+            {
+                "stream_id": "my-stream-id",
+                "title": "My Stream",
+                "status": "open",
+                "file_count": 0,
+                "total_bytes": 0,
+                "user_id": HEADERS["X-User-Id"],
+            }
+        )
         client = TestClient(app)
         submission = {
             **VALID_SUBMISSION,
@@ -254,6 +266,18 @@ class TestDataSourceValidation:
         assert "empty ID" in resp.json()["detail"]
 
     def test_mixed_valid_sources(self, env):
+        from v2.stream_store import get_stream_store
+
+        get_stream_store().create_stream(
+            {
+                "stream_id": "my-stream",
+                "title": "My Mixed Stream",
+                "status": "open",
+                "file_count": 0,
+                "total_bytes": 0,
+                "user_id": HEADERS["X-User-Id"],
+            }
+        )
         client = TestClient(app)
         submission = {
             **VALID_SUBMISSION,

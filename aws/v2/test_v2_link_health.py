@@ -22,6 +22,7 @@ Nothing here touches the network: every probe goes through httpx.MockTransport.
 from __future__ import annotations
 
 import json
+import socket
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -40,6 +41,13 @@ from v2.storage import reset_storage_backend
 HEADERS = {"X-User-Id": "test-user"}
 CURATOR_HEADERS = {"X-User-Id": "curator-user"}
 NCSA = "82f1b5c6-6e9b-11e5-ba47-22000b92c6ec"
+_PUBLIC_DNS = [(2, 1, 6, "", ("93.184.216.34", 443))]
+
+
+@pytest.fixture(autouse=True)
+def _mock_public_dns(monkeypatch: pytest.MonkeyPatch):
+    """Keep link-health tests 100% offline-deterministic under fail-closed DNS."""
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: _PUBLIC_DNS)
 
 
 @pytest.fixture()

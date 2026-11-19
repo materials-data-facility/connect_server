@@ -205,6 +205,8 @@ class StorageBackend(ABC):
         value = (stream_id or "").strip()
         if not value:
             raise ValueError("stream_id is required")
+        if value in (".", "..") or value.startswith(".") or ".." in value:
+            raise ValueError(f"Invalid stream_id: {stream_id!r}")
         if not re.fullmatch(r"[A-Za-z0-9._:-]+", value):
             raise ValueError(f"Invalid stream_id: {stream_id!r}")
         return value

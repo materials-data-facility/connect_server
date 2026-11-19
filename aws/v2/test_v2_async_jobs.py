@@ -172,9 +172,21 @@ def test_legacy_mint_submission_doi_job_also_indexes(
 
 
 def test_async_profile_job_with_sqlite_worker(async_sqlite_env):
+    from v2.stream_store import get_stream_store
+
     client = TestClient(app)
     headers = {"X-User-Id": "owner-user"}
     stream_id = "async-profile-stream"
+    get_stream_store().create_stream(
+        {
+            "stream_id": stream_id,
+            "title": "Async profile stream",
+            "status": "open",
+            "file_count": 0,
+            "total_bytes": 0,
+            "user_id": "owner-user",
+        }
+    )
 
     storage = get_storage_backend()
     storage.store_file(

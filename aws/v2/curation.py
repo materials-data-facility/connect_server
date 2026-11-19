@@ -28,13 +28,17 @@ from v2.store import get_store as get_submission_store
 
 
 # Curators can be defined by user ID or group
-CURATOR_USER_IDS = set(
-    os.environ.get("CURATOR_USER_IDS", "").split(",")
-) - {""}
+CURATOR_USER_IDS = {
+    entry.strip()
+    for entry in os.environ.get("CURATOR_USER_IDS", "").split(",")
+    if entry.strip()
+}
 
-CURATOR_GROUP_IDS = set(
-    os.environ.get("CURATOR_GROUP_IDS", "").split(",")
-) - {""}
+CURATOR_GROUP_IDS = {
+    entry.strip()
+    for entry in os.environ.get("CURATOR_GROUP_IDS", "").split(",")
+    if entry.strip()
+}
 
 
 def _portal_url() -> str:
@@ -44,9 +48,22 @@ def _portal_url() -> str:
 
 def _is_curator(auth: Dict[str, Any]) -> bool:
     """Check if the authenticated user is a curator."""
+    from v2.app.auth import _allow_local_dev_auth, get_auth_mode
+
     user_id = auth.get("user_id", "")
 
-    if user_id in CURATOR_USER_IDS:
+    curator_user_ids = {
+        entry.strip()
+        for entry in os.environ.get("CURATOR_USER_IDS", "").split(",")
+        if entry.strip()
+    }
+    curator_group_ids = {
+        entry.strip()
+        for entry in os.environ.get("CURATOR_GROUP_IDS", "").split(",")
+        if entry.strip()
+    }
+
+    if user_id in curator_user_ids:
         return True
 
     group_info = auth.get("group_info", "{}")
@@ -57,10 +74,14 @@ def _is_curator(auth: Dict[str, Any]) -> bool:
             group_info = {}
 
     user_groups = set(group_info.keys()) if isinstance(group_info, dict) else set()
-    if user_groups & CURATOR_GROUP_IDS:
+    if user_groups & curator_group_ids:
         return True
 
-    if os.environ.get("ALLOW_ALL_CURATORS", "").lower() in ("true", "1", "yes"):
+    if (
+        get_auth_mode() == "dev"
+        and _allow_local_dev_auth()
+        and os.environ.get("ALLOW_ALL_CURATORS", "").strip().lower() in ("true", "1", "yes")
+    ):
         return True
 
     return False
@@ -135,6 +156,18 @@ def _mint_doi_for_submission(
       on DataCite to reflect this version
     """
     from v2.datacite import get_datacite_client
+    from v2.search import dataset_is_public
+
+    if not dataset_is_public(submission):
+        # Never publish restricted dataset metadata (title, authors, abstract,
+        # keywords, funding) as a public findable DataCite DOI.
+        return {
+            "success": True,
+            "skipped": True,
+            "doi": None,
+            "dataset_doi": _find_dataset_doi(all_versions or []),
+            "reason": "Public findable DataCite DOI minting is disabled for restricted datasets",
+        }
 
     try:
         client = get_datacite_client()

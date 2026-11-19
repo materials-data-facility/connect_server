@@ -169,12 +169,21 @@ def admit_url(url: str) -> Optional[str]:
         return "credentials-in-url"
 
     def _non_public(ip) -> bool:
-        mapped = getattr(ip, "ipv4_mapped", None)
-        if mapped is not None:
-            return _non_public(mapped)
+        for attr in ("ipv4_mapped", "sixtofour"):
+            nested = getattr(ip, attr, None)
+            if nested is not None:
+                return _non_public(nested)
+        teredo = getattr(ip, "teredo", None)
+        if teredo is not None:
+            return any(_non_public(addr) for addr in teredo if addr is not None)
         return (
-            ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
-            or ip.is_reserved or ip.is_unspecified
+            not ip.is_global
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
         )
 
     try:
@@ -186,20 +195,32 @@ def admit_url(url: str) -> Optional[str]:
     try:
         infos = socket.getaddrinfo(host, parts.port or 443, proto=socket.IPPROTO_TCP)
     except Exception:
-        return None  # DNS failure is reported by the probe itself as unverifiable
+        return "dns-lookup-failed"
+    if not infos:
+        return "dns-lookup-failed"
     for info in infos:
         try:
             if _non_public(ipaddress.ip_address(info[4][0])):
                 return "resolves-to-non-public-ip"
         except ValueError:
-            continue
+            return "resolves-to-non-public-ip"
     return None
+
+
+class _ProbeResponse:
+    """Minimal response snapshot so streaming GET closes immediately after 1 byte."""
+
+    def __init__(self, status_code: int, headers: Any):
+        self.status_code = status_code
+        self.headers = headers
 
 
 def _request_following(client: Any, method: str, url: str, timeout: float, headers: Optional[Dict[str, str]] = None):
     """Issue ``method`` and follow up to MAX_REDIRECT_HOPS redirects, admitting every hop.
 
     Raises ``PermissionError(reason)`` when a hop is not admissible.
+    For GET requests, streams the response and reads at most 1 byte so a host
+    ignoring ``Range: bytes=0-0`` cannot exhaust worker memory.
     """
     from urllib.parse import urljoin
 
@@ -209,6 +230,24 @@ def _request_following(client: Any, method: str, url: str, timeout: float, heade
         reason = admit_url(current)
         if reason:
             raise PermissionError(reason)
+        if method == "GET" and hasattr(client, "stream"):
+            with client.stream(
+                method, current, timeout=timeout, headers=headers, follow_redirects=False
+            ) as stream_resp:
+                status_code = int(stream_resp.status_code)
+                resp_headers = dict(stream_resp.headers)
+                location = stream_resp.headers.get("location")
+                if status_code in (301, 302, 303, 307, 308) and location:
+                    current = urljoin(current, location)
+                    resp = _ProbeResponse(status_code, resp_headers)
+                    continue
+                try:
+                    for chunk in stream_resp.iter_bytes(chunk_size=1):
+                        if chunk:
+                            break
+                except Exception:
+                    pass
+                return _ProbeResponse(status_code, resp_headers)
         resp = client.request(method, current, timeout=timeout, headers=headers, follow_redirects=False)
         if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
             current = urljoin(current, resp.headers["location"])

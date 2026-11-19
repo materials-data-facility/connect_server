@@ -302,7 +302,8 @@ def _loading_recipe(record: Dict[str, Any], meta: Any) -> Dict[str, str]:
             "agent = MDFAgent()\n"
             f'agent.clone("{source_id}"{version_kw})'
         )
-        shell = f"pip install mdf-cli && mdf clone {source_id}"
+        version_flag = f" --version {version}" if version else ""
+        shell = f"pip install mdf-cli && mdf clone {source_id}{version_flag}"
     return {"python": python, "shell": shell}
 
 
@@ -347,6 +348,9 @@ def build_agent_card(record: Dict[str, Any]) -> Dict[str, Any]:
             else None
         ),
         "organization": record.get("organization") or meta.organization,
+        "publisher": meta.publisher,
+        "publication_year": meta.publication_year,
+        "status": record.get("status"),
         "authors": [
             {
                 key: value
@@ -360,6 +364,8 @@ def build_agent_card(record: Dict[str, Any]) -> Dict[str, Any]:
             for a in meta.authors
         ],
         "keywords": list(meta.keywords or []),
+        "funding": [f.model_dump(exclude_none=True) for f in (meta.funding or [])],
+        "related_works": [rw.model_dump(exclude_none=True) for rw in (meta.related_works or [])],
         "description": _truncate(meta.description, AGENT_DESCRIPTION_MAX_CHARS),
         "size_bytes": int(size_bytes or 0),
         "file_count": int(file_count or 0),

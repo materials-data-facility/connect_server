@@ -775,8 +775,8 @@ class DynamoSubmissionStore(SubmissionStore):
 
     def list_fanout_candidates(self, limit: int = 100000) -> List[Dict[str, Any]]:
         fields = (
-            "source_id", "version", "status", "dataset_mdata", "embedding_model",
-            "embedding_generated_at", "metadata_updated_at",
+            "source_id", "version", "status", "acl", "dataset_mdata",
+            "embedding_model", "embedding_generated_at", "metadata_updated_at",
             "link_health_checked_at",
         )
         names = {f"#f{i}": field for i, field in enumerate(fields)}
@@ -1360,7 +1360,7 @@ class SqliteSubmissionStore(SubmissionStore):
 
     def list_fanout_candidates(self, limit: int = 100000) -> List[Dict[str, Any]]:
         cur = self.conn.execute(
-            "SELECT source_id, version, status, dataset_mdata, embedding_model, "
+            "SELECT source_id, version, status, acl, dataset_mdata, embedding_model, "
             "embedding_generated_at, metadata_updated_at, link_health, "
             "link_health_checked_at FROM submissions ORDER BY source_id, version LIMIT ?",
             (limit,),

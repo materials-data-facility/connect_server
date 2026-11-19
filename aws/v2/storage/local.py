@@ -34,13 +34,20 @@ class LocalStorage(StorageBackend):
     def backend_name(self) -> str:
         return "local"
 
+    def _streams_root(self) -> Path:
+        """Canonical root directory under which all stream files must live."""
+        return (self.base_path / "streams").resolve()
+
     def _full_path(self, path: str) -> Path:
-        """Get full filesystem path."""
+        """Get full filesystem path strictly under base_path/streams."""
+        streams_root = self._streams_root()
         candidate = (self.base_path / path).resolve()
         try:
-            candidate.relative_to(self.base_path)
+            candidate.relative_to(streams_root)
         except ValueError as exc:
             raise ValueError(f"Invalid storage path: {path!r}") from exc
+        if candidate == streams_root:
+            raise ValueError(f"Invalid storage path: {path!r}")
         return candidate
 
     def _meta_path(self, file_path: Path) -> Path:

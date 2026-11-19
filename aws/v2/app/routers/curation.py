@@ -3,7 +3,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
 logger = logging.getLogger(__name__)
 
@@ -144,7 +144,7 @@ async def get_curation(
 @router.post("/curation/{source_id}/approve")
 async def approve(
     source_id: str,
-    payload: _ApproveRequest,
+    payload: _ApproveRequest = Body(default_factory=_ApproveRequest),
     auth: AuthContext = Depends(require_curator),
     store: SubmissionStore = Depends(get_submission_store),
 ):
@@ -166,6 +166,19 @@ async def approve(
             raise HTTPException(400, "metadata_updates must be JSON serializable")
         if update_size > 64 * 1024:
             raise HTTPException(400, "metadata_updates exceeds 64 KB")
+        from v2.app.routers.submissions import _validate_data_sources, _validate_optional_urls
+
+        if "data_sources" in payload.metadata_updates:
+            ds = payload.metadata_updates["data_sources"]
+            if not isinstance(ds, list):
+                raise HTTPException(400, "data_sources must be a list")
+            ds_errors = _validate_data_sources(ds)
+            if ds_errors:
+                raise HTTPException(400, f"Invalid data_sources: {'; '.join(ds_errors)}")
+        _validate_optional_urls(
+            download_url=payload.metadata_updates.get("download_url"),
+            external=payload.metadata_updates.get("external"),
+        )
 
     status = submission.get("status")
     # "approved" is accepted as well as "pending_curation": approval persists the

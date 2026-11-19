@@ -5,6 +5,7 @@ from typing import Any, Dict, Optional, Tuple
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from v2.app.auth import (
+    _caller_identity_ids,
     can_view_dataset,
     get_optional_auth,
     is_curator,
@@ -64,12 +65,28 @@ def _resolve_published(
         if fallback is not None:
             return fallback, fallback.get("source_id", source_id)
 
+    # Legacy v1 id lookup: check if the canonical dataset has a newer
+    # published version the caller cannot view before serving a migrated row.
     legacy = store.get_by_legacy_source_id(source_id)
     canonical = legacy.get("source_id") if legacy else None
     if canonical and canonical != source_id:
         if version is not None:
             # An explicit version always refers to the canonical dataset.
             return _resolve_published(store, canonical, version, auth)
+        # Never serve a superseded migrated row if the canonical dataset's
+        # newest published version is restricted from this caller.
+        canonical_versions = store.list_versions(canonical)
+        canonical_published = [
+            r for r in canonical_versions if r.get("status") == "published"
+        ]
+        if canonical_published:
+            newest_canonical_ver = latest_version(canonical_published)
+            newest_canonical = next(
+                (r for r in canonical_published if r.get("version") == newest_canonical_ver),
+                None,
+            )
+            if newest_canonical is not None and not can_view_dataset(auth, newest_canonical):
+                return None, None
         # A v1 id names one specific migrated version; serve it when it is
         # published and visible, otherwise resolve the canonical dataset.
         if can_view_dataset(auth, legacy) and legacy.get("status") == "published":
@@ -84,15 +101,31 @@ def _newest_visible(
     source_id: str,
     auth: Optional[AuthContext],
 ) -> Optional[Dict[str, Any]]:
-    """The newest version of a dataset that the caller is allowed to view."""
-    viewable = [
-        r for r in store.list_versions(source_id) if can_view_dataset(auth, r)
-    ]
+    """The newest version of a dataset that the caller is allowed to view.
+
+    Only falls back past unpublished in-flight versions (e.g. pending_curation
+    or approved). Never falls back past a newer *published* version that the
+    caller is unauthorized to view — restricting a published dataset must hide
+    it rather than silently serving an older public version.
+    """
+    versions = store.list_versions(source_id)
+    if not versions:
+        return None
+
+    all_published = [r for r in versions if r.get("status") == "published"]
+    if all_published:
+        newest_pub_ver = latest_version(all_published)
+        newest_pub = next(
+            (r for r in all_published if r.get("version") == newest_pub_ver),
+            None,
+        )
+        if newest_pub is not None and can_view_dataset(auth, newest_pub):
+            return newest_pub
+        return None
+
+    viewable = [r for r in versions if can_view_dataset(auth, r)]
     if not viewable:
         return None
-    published = [r for r in viewable if r.get("status") == "published"]
-    if published:
-        viewable = published
     target = latest_version(viewable)
     for r in viewable:
         if r.get("version") == target:
@@ -115,7 +148,8 @@ def _build_permissions(auth: Optional[AuthContext], record: Dict[str, Any]) -> D
     if not auth:
         return {"can_edit": False, "can_delete": False, "can_curate": False}
 
-    owner = record.get("user_id") == auth.user_id
+    owner_id = record.get("user_id")
+    owner = bool(owner_id and owner_id in _caller_identity_ids(auth))
     curator = is_curator(auth)
     status = record.get("status", "")
 
@@ -186,6 +220,11 @@ async def get_citation(
         raise HTTPException(404, "Dataset not found")
 
     fmt = (format or "all").lower()
+    if fmt not in ("all", "bibtex", "ris", "apa", "datacite"):
+        raise HTTPException(
+            400,
+            "format must be one of: 'all', 'bibtex', 'ris', 'apa', 'datacite'",
+        )
 
     result = {
         "success": True,
@@ -235,6 +274,10 @@ async def get_card_by_slug(
     slug: str,
     version: Optional[str] = Query(None),
     track: bool = Query(True),
+    format: Optional[str] = Query(
+        None,
+        description='Card shape: omitted/"full" for the UI card, "agent" for the compact machine-readable one.',
+    ),
     auth: Optional[AuthContext] = Depends(get_optional_auth),
     store: SubmissionStore = Depends(get_submission_store),
 ):
@@ -246,6 +289,10 @@ async def get_card_by_slug(
 
     The ?version query param takes precedence over a version embedded in the slug.
     """
+    fmt = (format or "full").lower()
+    if fmt not in ("full", "agent"):
+        raise HTTPException(400, "format must be 'full' or 'agent'")
+
     source_id, slug_version = _parse_detail_slug(slug)
     try:
         source_id = validate_source_id_lenient(source_id)
@@ -260,7 +307,7 @@ async def get_card_by_slug(
     if not record:
         raise HTTPException(404, "Dataset not found")
 
-    card = build_dataset_card(record)
+    card = build_agent_card(record) if fmt == "agent" else build_dataset_card(record)
 
     if track:
         try:
@@ -268,6 +315,7 @@ async def get_card_by_slug(
         except Exception:
             logger.debug("Failed to increment view_count for %s", record.get("source_id"), exc_info=True)
 
+    _attach_owner_fields(card, auth, record)
     resp = {
         "success": True,
         "source_id": canonical or source_id,
@@ -275,6 +323,9 @@ async def get_card_by_slug(
         "card": card,
         "permissions": _build_permissions(auth, record),
     }
+    if fmt == "agent":
+        resp["format"] = "agent"
     if canonical and canonical != source_id:
+        resp["canonical_source_id"] = canonical
         resp["redirected_from"] = source_id
     return resp

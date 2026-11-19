@@ -56,7 +56,11 @@ def select_index_records(
     ``build_gmeta_entry`` writes their ``visible_to``, exactly as a publish does.
     """
     by_source: Dict[str, List[Dict[str, Any]]] = {}
+    test_skipped = 0
     for record in records:
+        if record.get("test"):
+            test_skipped += 1
+            continue
         source_id = record.get("source_id")
         if not source_id or not record.get("version"):
             continue
@@ -75,6 +79,7 @@ def select_index_records(
 
     stats = {
         "store_rows": len(records),
+        "test_rows_skipped": test_skipped,
         "datasets": len(by_source),
         "datasets_without_published_version": unpublished,
         "entries_to_ingest": len(selected),

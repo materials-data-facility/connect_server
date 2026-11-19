@@ -230,7 +230,8 @@ async def embed_query_endpoint(
     try:
         vector = embed_text(body.text)
     except EmbeddingError as exc:
-        raise HTTPException(503, f"Embedding unavailable: {exc}")
+        logger.warning("Embedding unavailable: %s", exc)
+        raise HTTPException(503, "Embedding service unavailable")
     return {"model": EMBEDDING_MODEL, "dims": len(vector), "embedding": vector}
 
 

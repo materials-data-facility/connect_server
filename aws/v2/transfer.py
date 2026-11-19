@@ -67,6 +67,18 @@ def _get_user_transfer_client(user_transfer_token: str):
     )
 
 
+def _validate_globus_path(path: str) -> str:
+    """Ensure a globus:// path contains no parent-directory traversal segments."""
+    if not path or not path.startswith("/"):
+        raise ValueError(f"globus:// path must start with '/': {path!r}")
+    if any(ord(ch) < 32 for ch in path):
+        raise ValueError(f"globus:// path contains control characters: {path!r}")
+    parts = path.replace("\\", "/").split("/")
+    if any(part == ".." for part in parts):
+        raise ValueError(f"globus:// path must not contain '..' segments: {path!r}")
+    return path
+
+
 def parse_globus_uri(uri: str) -> tuple[str, str]:
     """Parse a globus://collection_uuid/path URI into (collection_uuid, path)."""
     if not uri.startswith("globus://"):
@@ -75,7 +87,9 @@ def parse_globus_uri(uri: str) -> tuple[str, str]:
     slash_idx = rest.find("/")
     if slash_idx <= 0:
         raise ValueError(f"globus:// URI missing path: {uri}")
-    return rest[:slash_idx], rest[slash_idx:]
+    collection_id = rest[:slash_idx]
+    path = _validate_globus_path(rest[slash_idx:])
+    return collection_id, path
 
 
 def initiate_transfer(
@@ -105,6 +119,14 @@ def initiate_transfer(
         Dict with task_id, acl_rule_id, destination_path
     """
     import globus_sdk
+
+    _validate_globus_path(source_path)
+    if not source_path.endswith("/"):
+        filename = source_path.rsplit("/", 1)[-1]
+        if filename in ("", ".", ".."):
+            raise ValueError(f"Invalid filename in globus source_path: {source_path!r}")
+    else:
+        filename = None
 
     destination_path = f"{MDF_BASE_PATH}/{source_id}/{version}/"
 
@@ -140,27 +162,31 @@ def initiate_transfer(
         # If ACL creation fails, log but continue — user may already have access
         logger.warning("ACL creation failed (continuing): %s", exc)
 
-    # Step 3: Submit transfer using user's token
-    user_tc = _get_user_transfer_client(user_transfer_token)
+    # Step 3: Submit transfer using user's token; revoke temporary rw ACL if submission fails
+    try:
+        user_tc = _get_user_transfer_client(user_transfer_token)
 
-    deadline = datetime.now(timezone.utc) + timedelta(hours=TRANSFER_DEADLINE_HOURS)
-    transfer_data = globus_sdk.TransferData(
-        source_endpoint=source_endpoint,
-        destination_endpoint=NCSA_MDF_COLLECTION_UUID,
-        label=f"MDF Connect: {source_id} v{version}",
-        sync_level="checksum",
-        deadline=deadline.isoformat(),
-    )
+        deadline = datetime.now(timezone.utc) + timedelta(hours=TRANSFER_DEADLINE_HOURS)
+        transfer_data = globus_sdk.TransferData(
+            source_endpoint=source_endpoint,
+            destination_endpoint=NCSA_MDF_COLLECTION_UUID,
+            label=f"MDF Connect: {source_id} v{version}",
+            sync_level="checksum",
+            deadline=deadline.isoformat(),
+        )
 
-    # If source_path ends with /, transfer entire directory recursively
-    if source_path.endswith("/"):
-        transfer_data.add_item(source_path, destination_path, recursive=True)
-    else:
-        # Single file — extract filename for destination
-        filename = source_path.rsplit("/", 1)[-1]
-        transfer_data.add_item(source_path, f"{destination_path}{filename}")
+        # If source_path ends with /, transfer entire directory recursively
+        if source_path.endswith("/"):
+            transfer_data.add_item(source_path, destination_path, recursive=True)
+        else:
+            # Single file — use validated filename for destination
+            transfer_data.add_item(source_path, f"{destination_path}{filename}")
 
-    task_result = user_tc.submit_transfer(transfer_data)
+        task_result = user_tc.submit_transfer(transfer_data)
+    except Exception:
+        if acl_rule_id:
+            cleanup_transfer_acl(acl_rule_id)
+        raise
     task_id = task_result["task_id"]
     initiated_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     logger.info("Submitted transfer task %s: %s -> %s:%s", task_id, source_endpoint, NCSA_MDF_COLLECTION_UUID, destination_path)

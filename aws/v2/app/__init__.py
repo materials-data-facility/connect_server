@@ -14,12 +14,34 @@ from v2.config import configure_logging
 configure_logging()
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="MDF Connect v2")
+_OPENAPI_TAGS = [
+    {"name": "health", "description": "Service health and caller authentication diagnostics."},
+    {"name": "submissions", "description": "Dataset submission, versioning, metadata editing, and lifecycle management."},
+    {"name": "cards", "description": "Dataset cards, detail slugs, and formatted citations."},
+    {"name": "search", "description": "Full-text, faceted, semantic, and related-dataset discovery."},
+    {"name": "preview", "description": "Dataset file listings and tabular/text data previews."},
+    {"name": "curation", "description": "Curator review queue, approval, and rejection workflows."},
+    {"name": "admin", "description": "Curator administration for sync, embeddings, and link health."},
+]
+
+app = FastAPI(
+    title="MDF Connect v2",
+    version="2.1.0",
+    description=(
+        "Materials Data Facility Connect v2 API for submitting, curating, "
+        "discovering, citing, and inspecting scientific datasets."
+    ),
+    openapi_tags=_OPENAPI_TAGS,
+)
 
 _cors_raw = os.environ.get("CORS_ALLOWED_ORIGINS", "*")
 _cors_origins = [o.strip() for o in _cors_raw.split(",") if o.strip()] if _cors_raw != "*" else ["*"]
 _cors_allow_credentials = _cors_raw != "*"
 
+configure_app_middleware(app)
+# Register CORSMiddleware AFTER configure_app_middleware: Starlette applies
+# middleware in LIFO order, so CORS runs outermost — OPTIONS preflights do not
+# consume rate-limit quota and early 413/429 responses carry CORS headers.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
@@ -27,7 +49,6 @@ app.add_middleware(
     allow_headers=["Content-Type", "Authorization", "X-User-Id", "X-User-Email", "X-User-Name", "X-Globus-Token", "X-MDF-Token", "X-Groups-Token"],
     allow_credentials=_cors_allow_credentials,
 )
-configure_app_middleware(app)
 
 
 @app.exception_handler(Exception)

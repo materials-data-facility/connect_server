@@ -49,12 +49,20 @@ def _emails_enabled() -> bool:
 # SES send
 # ---------------------------------------------------------------------------
 
+def _sanitize_subject(subject: str) -> str:
+    """Strip CR/LF and control characters so SES never rejects header subjects."""
+    cleaned = str(subject or "").replace("\r", " ").replace("\n", " ")
+    cleaned = "".join(ch if ord(ch) >= 32 else " " for ch in cleaned)
+    return " ".join(cleaned.split())
+
+
 def _send(to: List[str], subject: str, html: str, text: str) -> bool:
     """Send via SES. Silently logs and returns False on any failure."""
+    safe_subject = _sanitize_subject(subject)
     if not to:
         return True
     if not _emails_enabled():
-        logger.debug("Email skipped (SES_FROM_EMAIL not set): %s → %s", subject, to)
+        logger.debug("Email skipped (SES_FROM_EMAIL not set): %s → %s", safe_subject, to)
         return True
     try:
         import boto3
@@ -64,14 +72,14 @@ def _send(to: List[str], subject: str, html: str, text: str) -> bool:
             Source=_from_address(),
             Destination={"ToAddresses": to},
             Message={
-                "Subject": {"Data": subject, "Charset": "UTF-8"},
+                "Subject": {"Data": safe_subject, "Charset": "UTF-8"},
                 "Body": {
                     "Html": {"Data": html, "Charset": "UTF-8"},
                     "Text": {"Data": text, "Charset": "UTF-8"},
                 },
             },
         )
-        logger.info("Email sent subject=%r to=%s", subject, to)
+        logger.info("Email sent subject=%r to=%s", safe_subject, to)
         return True
     except Exception:
         logger.warning("Failed to send email to %s", to, exc_info=True)
