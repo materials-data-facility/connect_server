@@ -36,7 +36,7 @@ app = FastAPI(
 
 _cors_raw = os.environ.get("CORS_ALLOWED_ORIGINS", "*")
 _cors_origins = [o.strip() for o in _cors_raw.split(",") if o.strip()] if _cors_raw != "*" else ["*"]
-_cors_allow_credentials = _cors_raw != "*"
+_cors_allow_credentials = "*" not in _cors_origins
 
 configure_app_middleware(app)
 # Register CORSMiddleware AFTER configure_app_middleware: Starlette applies
@@ -61,12 +61,12 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
 
 
-@app.get("/health")
+@app.get("/health", tags=["health"])
 async def health():
     return {"status": "ok", "service": "mdf-v2"}
 
 
-@app.get("/auth/check")
+@app.get("/auth/check", tags=["health"])
 async def auth_check(
     auth=Depends(get_auth),
 ):
@@ -89,11 +89,11 @@ from v2.app.routers import submissions, search, cards, curation, preview, admin 
 # from v2.app.routers import streams  # noqa: E402  — disabled until stream feature is ready
 # from v2.app.routers import files  # noqa: E402  — disabled until stream feature is ready
 
-app.include_router(submissions.router)
+app.include_router(submissions.router, tags=["submissions"])
 # app.include_router(streams.router)  — disabled until stream feature is ready
 # app.include_router(files.router)  — disabled until stream feature is ready
-app.include_router(search.router)
-app.include_router(cards.router)
-app.include_router(curation.router)
-app.include_router(preview.router)
-app.include_router(admin.router)
+app.include_router(search.router, tags=["search"])
+app.include_router(cards.router, tags=["cards"])
+app.include_router(curation.router, tags=["curation"])
+app.include_router(preview.router, tags=["preview"])
+app.include_router(admin.router, tags=["admin"])

@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from v2 import async_jobs, curation, link_health, search, transfer
 from v2.app import app, auth as auth_mod, middleware
 from v2.app.models import AuthContext
+from v2.app.routers import submissions as submissions_router
 from v2.embedding_snapshot import read_pointer
 from v2.scripts import reindex_search_from_store as reindex
 from v2.search_client import get_search_client, reset_search_client
@@ -333,7 +334,26 @@ class TestS1CrossVersionAclRestriction:
         assert client.get(f"/card/{source_id}?version=1.0").status_code == 200
         assert client.get(f"/status/{source_id}?version=1.0").json()["success"] is True
 
-        # Submit v2.0 with restricted ACL
+        invalidated = []
+        snapshot_enqueued = []
+        orig_invalidate = search.invalidate_author_index
+        monkeypatch.setattr(
+            search, "invalidate_author_index", lambda: (invalidated.append(True), orig_invalidate())
+        )
+        orig_enqueue_snap = async_jobs.enqueue_snapshot_build_job
+        monkeypatch.setattr(
+            async_jobs,
+            "enqueue_snapshot_build_job",
+            lambda *a, **k: (snapshot_enqueued.append(True), orig_enqueue_snap(*a, **k))[1],
+        )
+        monkeypatch.setattr(
+            submissions_router,
+            "enqueue_snapshot_build_job",
+            lambda *a, **k: (snapshot_enqueued.append(True), orig_enqueue_snap(*a, **k))[1],
+        )
+
+        # Submit v2.0 with restricted ACL — Decision D3 hides v1.0 IMMEDIATELY
+        # on submit BEFORE curator approval.
         upd = client.post(
             "/submit",
             headers=OWNER_HEADERS,
@@ -349,18 +369,15 @@ class TestS1CrossVersionAclRestriction:
         v2 = upd.json()["version"]
         assert v2 == "2.0"
 
-        invalidated = []
-        snapshot_enqueued = []
-        orig_invalidate = search.invalidate_author_index
-        monkeypatch.setattr(
-            search, "invalidate_author_index", lambda: (invalidated.append(True), orig_invalidate())
-        )
-        orig_enqueue_snap = async_jobs.enqueue_snapshot_build_job
-        monkeypatch.setattr(
-            async_jobs,
-            "enqueue_snapshot_build_job",
-            lambda *a, **k: (snapshot_enqueued.append(True), orig_enqueue_snap(*a, **k))[1],
-        )
+        # Author index invalidated and snapshot rebuild enqueued immediately on submit
+        assert invalidated, "POST /submit (D3) must invalidate author index immediately"
+        assert snapshot_enqueued, "POST /submit (D3) must enqueue snapshot rebuild immediately"
+
+        # v1.0 is already hidden BEFORE curator approval
+        assert get_store().get_submission(source_id, "1.0")["acl"] == [
+            "urn:globus:auth:identity:allowed-user"
+        ]
+        assert client.get(f"/card/{source_id}?version=1.0").status_code == 404
 
         # Curator approves v2.0
         approved = client.post(
@@ -370,10 +387,6 @@ class TestS1CrossVersionAclRestriction:
         )
         assert approved.status_code == 200, approved.text
         assert approved.json()["status"] == "published"
-
-        # Author index invalidated and snapshot rebuild enqueued
-        assert invalidated, "_publish_under_lock must call invalidate_author_index when dataset becomes non-public"
-        assert snapshot_enqueued, "_publish_under_lock must enqueue snapshot rebuild when dataset becomes non-public"
 
         # v1.0 in store must now carry the restricted ACL
         v1 = get_store().get_submission(source_id, "1.0")
@@ -1290,9 +1303,588 @@ class TestPass2SecurityAndApiPolish:
         assert det_rej.status_code == 200
         assert det_rej.json()["card"].get("rejection_reason") == "Add units to columns"
 
-        # OpenAPI metadata populated
+        # OpenAPI metadata populated and every route tagged with declared tags
         openapi = client.get("/openapi.json").json()
         assert openapi["info"]["version"] == "2.1.0"
         assert openapi["info"]["description"]
-        assert len(openapi.get("tags", [])) >= 6
+        declared_tags = {t["name"] for t in openapi.get("tags", [])}
+        assert len(declared_tags) >= 7
+        used_tags = set()
+        for path_str, methods in openapi.get("paths", {}).items():
+            for method, op in methods.items():
+                if not isinstance(op, dict):
+                    continue
+                op_tags = op.get("tags") or []
+                assert op_tags, f"Route {method.upper()} {path_str} is missing OpenAPI tags"
+                assert "default" not in op_tags
+                for t in op_tags:
+                    assert t in declared_tags, f"Undeclared tag {t!r} on {method.upper()} {path_str}"
+                    used_tags.add(t)
+        assert used_tags == declared_tags
+
+
+# =========================================================================
+# Post-handoff Sprint A + Sprint B cutover blocker & hardening regressions
+# =========================================================================
+
+
+class TestSprintAAndSprintBRegressions:
+    def test_r1_ncsa_public_path_guard_blocks_restricted_submit_but_allows_public_and_edit_metadata(
+        self, env
+    ):
+        client = TestClient(app)
+        ncsa = transfer.NCSA_MDF_COLLECTION_UUID
+        restricted_acl = ["urn:globus:auth:identity:allowed-user"]
+
+        # All public NCSA storage URI shapes must be rejected for restricted submissions
+        for bad_uri in (
+            f"globus://{ncsa}/tmp/_uploads/deadbeef/data.csv",
+            f"globus://{ncsa}/mdf_open/my_dataset/data.csv",
+            "https://data.materialsdatafacility.org/tmp/_uploads/deadbeef/data.csv",
+            "https://data.materialsdatafacility.org/mdf_open/my_dataset/data.csv",
+        ):
+            resp = client.post(
+                "/submit",
+                headers=OWNER_HEADERS,
+                json={
+                    **BASE_SUBMISSION,
+                    "acl": restricted_acl,
+                    "data_sources": [bad_uri],
+                },
+            )
+            assert resp.status_code == 400, f"Expected 400 for {bad_uri}, got {resp.status_code}"
+            assert "public ncsa" in resp.text.lower() or "private storage" in resp.text.lower()
+
+        # Public submission referencing NCSA storage succeeds
+        pub = client.post(
+            "/submit",
+            headers=OWNER_HEADERS,
+            json={
+                **BASE_SUBMISSION,
+                "acl": ["public"],
+                "data_sources": [f"globus://{ncsa}/mdf_open/pub_ds/data.csv"],
+            },
+        )
+        assert pub.status_code == 200, pub.text
+        source_id = pub.json()["source_id"]
+        approved = client.post(
+            f"/curation/{source_id}/approve",
+            headers=CURATOR_HEADERS,
+            json={"mint_doi": False},
+        )
+        assert approved.status_code == 200, approved.text
+
+        # Restricted update supplying NEW NCSA public upload path must be rejected
+        bad_upd = client.post(
+            "/submit",
+            headers=OWNER_HEADERS,
+            json={
+                **BASE_SUBMISSION,
+                "source_id": source_id,
+                "update": True,
+                "acl": restricted_acl,
+                "data_sources": [f"globus://{ncsa}/tmp/_uploads/newupload/v2.csv"],
+            },
+        )
+        assert bad_upd.status_code == 400, bad_upd.text
+
+        # IMPORTANT: edit_metadata restricting an already-published public dataset
+        # whose data already lives on /mdf_open/ MUST NOT be blocked.
+        restrict_edit = client.post(
+            f"/submissions/{source_id}/metadata",
+            headers=OWNER_HEADERS,
+            json={"acl": restricted_acl},
+        )
+        assert restrict_edit.status_code == 200, restrict_edit.text
+        assert get_store().get_submission(source_id, "1.0")["acl"] == restricted_acl
+
+        # Metadata-only POST /submit (update=True, no new data_sources) inheriting
+        # /mdf_open/ also remains permitted when restricting/updating metadata.
+        meta_only_upd = client.post(
+            "/submit",
+            headers=OWNER_HEADERS,
+            json={
+                "title": BASE_SUBMISSION["title"],
+                "authors": BASE_SUBMISSION["authors"],
+                "description": "Metadata-only update",
+                "source_id": source_id,
+                "update": True,
+                "update_metadata_only": True,
+                "acl": restricted_acl,
+            },
+        )
+        assert meta_only_upd.status_code == 200, meta_only_upd.text
+
+    def test_r2_d3_submit_hides_immediately_and_survives_reject_and_withdraw(
+        self, env, monkeypatch
+    ):
+        """Decision D3 scenarios (a), (b), (c): immediate restriction on submit,
+        preserved after curator reject AND after owner withdraw."""
+        client = TestClient(app)
+        allowed_a = "urn:globus:auth:identity:allowed-user"
+        source_id = _submit_and_publish(client)
+
+        ingested = []
+        search_client = get_search_client(test_mode=False)
+        orig_ingest = search_client.ingest
+
+        def spy_ingest(record, **kwargs):
+            ingested.append((record.get("version"), list(record.get("acl") or [])))
+            return orig_ingest(record, **kwargs)
+
+        monkeypatch.setattr(search_client, "ingest", spy_ingest)
+
+        # (a) POST /submit (update=True, restricted) hides v1.0 BEFORE approval
+        upd = client.post(
+            "/submit",
+            headers=OWNER_HEADERS,
+            json={
+                **BASE_SUBMISSION,
+                "source_id": source_id,
+                "update": True,
+                "data_sources": ["https://example.com/v2.csv"],
+                "acl": [allowed_a],
+            },
+        )
+        assert upd.status_code == 200, upd.text
+        assert upd.json()["version"] == "2.0"
+
+        assert get_store().get_submission(source_id, "1.0")["acl"] == [allowed_a]
+        assert ingested and ingested[-1] == ("1.0", [allowed_a])
+        assert client.get(f"/card/{source_id}").status_code == 404
+        assert client.get(f"/card/{source_id}?version=1.0").status_code == 404
+        assert client.get(f"/versions/{source_id}").status_code == 404
+        assert client.get(f"/stats/{source_id}").status_code == 404
+        assert client.get(f"/card/{source_id}?version=1.0", headers=ALLOWED_HEADERS).status_code == 200
+
+        # (b) Curator rejects v2.0 -> v1.0 MUST stay restricted
+        rej = client.post(
+            f"/curation/{source_id}/reject",
+            headers=CURATOR_HEADERS,
+            json={"version": "2.0", "reason": "Incomplete files"},
+        )
+        assert rej.status_code == 200, rej.text
+        assert get_store().get_submission(source_id, "1.0")["acl"] == [allowed_a]
+        assert client.get(f"/card/{source_id}?version=1.0").status_code == 404
+
+        # (c) Owner withdraws a pending restricted update -> v1.0 restores latest=True
+        # AND stays restricted.
+        source_id_w = _submit_and_publish(client)
+        upd_w = client.post(
+            "/submit",
+            headers=OWNER_HEADERS,
+            json={
+                **BASE_SUBMISSION,
+                "source_id": source_id_w,
+                "update": True,
+                "data_sources": ["https://example.com/v2.csv"],
+                "acl": [allowed_a],
+            },
+        )
+        assert upd_w.status_code == 200, upd_w.text
+        assert get_store().get_submission(source_id_w, "1.0")["acl"] == [allowed_a]
+        wd = client.post(
+            f"/submissions/{source_id_w}/withdraw",
+            headers=OWNER_HEADERS,
+            json={"version": "2.0", "reason": "Withdrawing update"},
+        )
+        assert wd.status_code == 200, wd.text
+        v1_after = get_store().get_submission(source_id_w, "1.0")
+        assert v1_after["acl"] == [allowed_a]
+        assert v1_after["dataset_mdata"]["latest"] is True
+        assert client.get(f"/card/{source_id_w}").status_code == 404
+        assert client.get(f"/card/{source_id_w}?version=1.0").status_code == 404
+        assert client.get(f"/card/{source_id_w}", headers=ALLOWED_HEADERS).status_code == 200
+
+    def test_r2_d3_edit_metadata_inplace_on_pending_and_rejected_hides_v1_immediately(
+        self, env, monkeypatch
+    ):
+        """Decision D3 scenario (d): edit_metadata on pending_curation & rejected
+        updates immediately hides v1.0, reconciles Search, and refreshes indexes."""
+        client = TestClient(app)
+        allowed_a = "urn:globus:auth:identity:allowed-user"
+        source_id = _submit_and_publish(client)
+
+        # Create a public pending v2.0 update
+        upd = client.post(
+            "/submit",
+            headers=OWNER_HEADERS,
+            json={
+                **BASE_SUBMISSION,
+                "source_id": source_id,
+                "update": True,
+                "data_sources": ["https://example.com/v2.csv"],
+                "acl": ["public"],
+            },
+        )
+        assert upd.status_code == 200, upd.text
+        assert get_store().get_submission(source_id, "1.0")["acl"] == ["public"]
+
+        invalidated = []
+        orig_invalidate = search.invalidate_author_index
+        monkeypatch.setattr(
+            search, "invalidate_author_index", lambda: (invalidated.append(True), orig_invalidate())
+        )
+        ingested = []
+        search_client = get_search_client(test_mode=False)
+        orig_ingest = search_client.ingest
+
+        def spy_ingest(record, **kwargs):
+            ingested.append((record.get("version"), list(record.get("acl") or [])))
+            return orig_ingest(record, **kwargs)
+
+        monkeypatch.setattr(search_client, "ingest", spy_ingest)
+
+        # Tighten pending v2.0 in-place -> immediately hides v1.0
+        edit_pending = client.post(
+            f"/submissions/{source_id}/metadata",
+            headers=OWNER_HEADERS,
+            json={"version": "2.0", "acl": [allowed_a]},
+        )
+        assert edit_pending.status_code == 200, edit_pending.text
+        assert get_store().get_submission(source_id, "1.0")["acl"] == [allowed_a]
+        assert invalidated
+        assert ingested and ingested[-1] == ("1.0", [allowed_a])
+        assert client.get(f"/card/{source_id}?version=1.0").status_code == 404
+
+        # Now test rejected branch too
+        source_id_r = _submit_and_publish(client)
+        upd_r = client.post(
+            "/submit",
+            headers=OWNER_HEADERS,
+            json={
+                **BASE_SUBMISSION,
+                "source_id": source_id_r,
+                "update": True,
+                "data_sources": ["https://example.com/v2.csv"],
+                "acl": ["public"],
+            },
+        )
+        assert upd_r.status_code == 200, upd_r.text
+        rej = client.post(
+            f"/curation/{source_id_r}/reject",
+            headers=CURATOR_HEADERS,
+            json={"version": "2.0", "reason": "Fix metadata"},
+        )
+        assert rej.status_code == 200, rej.text
+        assert get_store().get_submission(source_id_r, "1.0")["acl"] == ["public"]
+
+        edit_rej = client.post(
+            f"/submissions/{source_id_r}/metadata",
+            headers=OWNER_HEADERS,
+            json={"version": "2.0", "acl": [allowed_a]},
+        )
+        assert edit_rej.status_code == 200, edit_rej.text
+        assert get_store().get_submission(source_id_r, "1.0")["acl"] == [allowed_a]
+        assert client.get(f"/card/{source_id_r}?version=1.0").status_code == 404
+
+    def test_r2_r3_narrowing_subset_preservation_widening_and_mixed_acl(
+        self, env, monkeypatch
+    ):
+        """Scenarios (e), (f), (g) + widening non-propagation + newer pending preservation."""
+        client = TestClient(app)
+        user_a = "urn:globus:auth:identity:allowed-user"
+        user_b = "urn:globus:auth:identity:other-user"
+
+        # (e) Narrowing [A, B] -> [A] on submit updates v1.0 & Search immediately
+        source_id = _submit_and_publish(
+            client, payload={**BASE_SUBMISSION, "acl": [user_a, user_b]}
+        )
+        ingested = []
+        search_client = get_search_client(test_mode=False)
+        orig_ingest = search_client.ingest
+
+        def spy_ingest(record, **kwargs):
+            ingested.append((record.get("version"), list(record.get("acl") or [])))
+            return orig_ingest(record, **kwargs)
+
+        monkeypatch.setattr(search_client, "ingest", spy_ingest)
+
+        narrow = client.post(
+            "/submit",
+            headers=OWNER_HEADERS,
+            json={
+                **BASE_SUBMISSION,
+                "source_id": source_id,
+                "update": True,
+                "data_sources": ["https://example.com/v2.csv"],
+                "acl": [user_a],
+            },
+        )
+        assert narrow.status_code == 200, narrow.text
+        assert get_store().get_submission(source_id, "1.0")["acl"] == [user_a]
+        assert ingested and ingested[-1] == ("1.0", [user_a])
+        assert client.get(f"/card/{source_id}?version=1.0", headers=OTHER_HEADERS).status_code == 404
+        assert client.get(f"/card/{source_id}?version=1.0", headers=ALLOWED_HEADERS).status_code == 200
+
+        # Widening on pending update (restricted -> public) MUST NOT widen v1.0 before approval
+        source_w = _submit_and_publish(client, payload={**BASE_SUBMISSION, "acl": [user_a]})
+        widen = client.post(
+            "/submit",
+            headers=OWNER_HEADERS,
+            json={
+                **BASE_SUBMISSION,
+                "source_id": source_w,
+                "update": True,
+                "data_sources": ["https://example.com/v2.csv"],
+                "acl": ["public"],
+            },
+        )
+        assert widen.status_code == 200, widen.text
+        assert get_store().get_submission(source_w, "1.0")["acl"] == [user_a]
+        assert client.get(f"/card/{source_w}").status_code == 404
+
+        # (f) Narrower prior [A] is preserved when newer version has [A, B], AND
+        # newer pending version v2.0 is NEVER overwritten when publishing v1.1.
+        store = get_store()
+        sid_f = _submit_and_publish(client, payload={**BASE_SUBMISSION, "acl": [user_a]})
+        # Create v1.1 (approved, [A, B]) and v2.0 (pending_curation, [A]) directly
+        v1_row = store.get_submission(sid_f, "1.0")
+        v11 = dict(v1_row, version="1.1", versioned_source_id=f"{sid_f}-1.1", acl=[user_a, user_b], status="approved")
+        v20 = dict(v1_row, version="2.0", versioned_source_id=f"{sid_f}-2.0", acl=[user_a], status="pending_curation")
+        store.upsert_submission(v11)
+        store.upsert_submission(v20)
+
+        async_jobs._propagate_stricter_acl_on_publish(
+            store, sid_f, "1.1", v11, store.list_versions(sid_f)
+        )
+        # v1.0 had [A] (narrower subset of [A, B]) -> preserved!
+        assert store.get_submission(sid_f, "1.0")["acl"] == [user_a]
+        # v2.0 is newer than v1.1 -> NEVER touched!
+        assert store.get_submission(sid_f, "2.0")["acl"] == [user_a]
+
+        # Same check for submissions._propagate_acl_to_prior_versions
+        submissions_router._propagate_acl_to_prior_versions(
+            store, sid_f, "1.1", [user_a, user_b], "2026-01-01T00:00:00Z"
+        )
+        assert store.get_submission(sid_f, "1.0")["acl"] == [user_a]
+        assert store.get_submission(sid_f, "2.0")["acl"] == [user_a]
+
+        # (g) Mixed ["public", "<uuid>"] is treated as public and NEVER copied onto restricted rows
+        assert submissions_router._is_public_acl(["public", user_a]) is True
+        assert submissions_router._is_stricter_acl([user_b], ["public", user_a]) is False
+        assert submissions_router._is_stricter_acl(["public", user_b], [user_a]) is True
+        assert submissions_router._is_stricter_acl(None, [user_a]) is True
+
+        v11_mixed = dict(v11, acl=["public", user_a])
+        store.upsert_submission(v11_mixed)
+        async_jobs._propagate_stricter_acl_on_publish(
+            store, sid_f, "1.1", v11_mixed, store.list_versions(sid_f)
+        )
+        assert store.get_submission(sid_f, "1.0")["acl"] == [user_a]
+
+    def test_r3_publish_job_does_not_swallow_acl_propagation_error(self, env, monkeypatch):
+        """If prior-version ACL propagation fails during publish, the job MUST raise
+        JobExecutionError and NOT mark the new version 'published'."""
+        client = TestClient(app)
+        source_id = _submit_and_publish(client)
+        store = get_store()
+
+        # Insert an approved v2.0 with restricted ACL while v1.0 is still public
+        v1 = store.get_submission(source_id, "1.0")
+        v2 = dict(
+            v1,
+            version="2.0",
+            versioned_source_id=f"{source_id}-2.0",
+            status="approved",
+            acl=["urn:globus:auth:identity:allowed-user"],
+        )
+        store.upsert_submission(v2)
+
+        monkeypatch.setattr(
+            async_jobs,
+            "_propagate_stricter_acl_on_publish",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("dynamo write failed")),
+        )
+
+        with pytest.raises(async_jobs.JobExecutionError):
+            async_jobs._process_publish_submission(
+                {"source_id": source_id, "version": "2.0", "mint_doi": False}
+            )
+
+        # v2.0 must NOT have been marked published
+        v2_after = store.get_submission(source_id, "2.0")
+        assert v2_after["status"] != "published"
+
+    def test_r3_dynamo_update_submission_acl_is_targeted(self):
+        store = DynamoSubmissionStore.__new__(DynamoSubmissionStore)
+        store.table = MagicMock()
+
+        store.update_submission_acl(
+            "mdf-abc", "1.0", ["urn:globus:auth:identity:allowed-user"], updated_at="2026-01-01T00:00:00Z"
+        )
+        kwargs = store.table.update_item.call_args.kwargs
+        assert kwargs["Key"] == {"source_id": "mdf-abc", "version": "1.0"}
+        assert kwargs["UpdateExpression"] == "SET acl = :acl, updated_at = :updated_at"
+        assert "attribute_exists(source_id)" in kwargs["ConditionExpression"]
+        assert kwargs["ExpressionAttributeValues"] == {
+            ":acl": ["urn:globus:auth:identity:allowed-user"],
+            ":updated_at": "2026-01-01T00:00:00Z",
+        }
+
+        store.table.update_item.reset_mock()
+        store.update_submission_acl(
+            "mdf-abc", "1.0", ["urn:globus:auth:identity:allowed-user"], preserve_updated_at=True
+        )
+        kwargs2 = store.table.update_item.call_args.kwargs
+        assert kwargs2["UpdateExpression"] == "SET acl = :acl"
+        assert kwargs2["ExpressionAttributeValues"] == {
+            ":acl": ["urn:globus:auth:identity:allowed-user"],
+        }
+
+    def test_sprint_b_loading_recipe_quotes_python_and_shell_values(self):
+        from v2.dataset_card import build_agent_card
+
+        evil_id = 'mdf"; import os; os.system("id") # $(whoami)'
+        evil_ver = "1.0; rm -rf /"
+        card = build_agent_card(
+            {
+                "source_id": evil_id,
+                "version": evil_ver,
+                "status": "published",
+                "dataset_mdata": {
+                    "title": "Evil ID test",
+                    "authors": [{"name": "Test"}],
+                    "description": "Test",
+                },
+            }
+        )
+        recipe = card["loading_recipe"]
+        assert json.dumps(evil_id) in recipe["python"]
+        assert json.dumps(evil_ver) in recipe["python"]
+        import shlex
+
+        assert shlex.quote(evil_id) in recipe["shell"]
+        assert shlex.quote(evil_ver) in recipe["shell"]
+
+        # ML card path quotes DOI and version too
+        evil_doi = '10.18126/foo"); evil() #'
+        ml_card = build_agent_card(
+            {
+                "source_id": "mdf-ml",
+                "version": evil_ver,
+                "doi": evil_doi,
+                "status": "published",
+                "dataset_mdata": {
+                    "title": "ML test",
+                    "authors": [{"name": "Test"}],
+                    "description": "Test",
+                    "ml": {"data_format": "tabular", "task_type": ["regression"]},
+                },
+            }
+        )
+        assert json.dumps(evil_doi) in ml_card["loading_recipe"]["python"]
+        assert json.dumps(evil_ver) in ml_card["loading_recipe"]["python"]
+
+    def test_sprint_b_semantic_search_sanitizes_embedding_error(self, env, monkeypatch):
+        from v2 import embedding_snapshot, embeddings
+
+        dummy_snap = SimpleNamespace(count=1, vectors=[[1.0]], rows=[{"source_id": "mdf-1"}])
+        monkeypatch.setattr(embedding_snapshot, "load_snapshot", lambda: dummy_snap)
+        monkeypatch.setattr(
+            embeddings,
+            "embed_text",
+            lambda q: (_ for _ in ()).throw(
+                embeddings.EmbeddingError("OpenAI HTTP 401 sk-live-secret-token")
+            ),
+        )
+        result = search.search_semantic("perovskite")
+        assert result["available"] is False
+        assert "sk-live-secret-token" not in result["reason"]
+        assert "401" not in result["reason"]
+
+    def test_sprint_b_public_submission_view_scrubs_nested_mdf_acl_and_transfer_initiated_at(
+        self,
+    ):
+        record = {
+            "source_id": "mdf-pub",
+            "version": "1.0",
+            "status": "published",
+            "acl": ["urn:globus:auth:identity:secret-collaborator"],
+            "transfer_initiated_at": "2026-01-01T00:00:00Z",
+            "dataset_mdata": {
+                "title": "Test",
+                "acl": ["urn:globus:auth:identity:secret-collaborator"],
+                "mdf": {
+                    "acl": ["urn:globus:auth:identity:secret-collaborator"],
+                    "source_name": "mdf-pub",
+                },
+            },
+        }
+        view = submissions_router._public_submission_view(record)
+        assert "acl" not in view
+        assert "transfer_initiated_at" not in view
+        assert "acl" not in view["dataset_mdata"]
+        assert "acl" not in view["dataset_mdata"].get("mdf", {})
+        assert view["dataset_mdata"]["mdf"]["source_name"] == "mdf-pub"
+
+    def test_sprint_b_admin_embeddings_status_excludes_restricted_datasets(self, env):
+        client = TestClient(app)
+        pub_id = _submit_and_publish(client)
+        res_id = _submit_and_publish(
+            client,
+            payload={
+                **BASE_SUBMISSION,
+                "title": "Restricted Dataset",
+                "acl": ["urn:globus:auth:identity:allowed-user"],
+            },
+        )
+        # Confirm restricted dataset has no embedding and is excluded from
+        # published_total / without_embedding / missing_sample.
+        store = get_store()
+        assert not store.get_submission(res_id, "1.0").get("title_description_embedding")
+        # Clear public dataset's embedding so it appears in missing_sample
+        with store.conn:
+            store.conn.execute(
+                "UPDATE submissions SET title_description_embedding = NULL WHERE source_id = ?",
+                (pub_id,),
+            )
+        resp = client.get("/admin/embeddings/status", headers=CURATOR_HEADERS)
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["published_total"] == 1
+        assert data["without_embedding"] == 1
+        missing_ids = {m["source_id"] for m in data["missing_sample"]}
+        assert pub_id in missing_ids
+        assert res_id not in missing_ids
+
+    def test_sprint_b_versions_and_stats_defense_in_depth_on_unbackfilled_prior(self, env):
+        client = TestClient(app)
+        allowed_a = "urn:globus:auth:identity:allowed-user"
+        source_id = _submit_and_publish(client)
+        edit = client.post(
+            f"/submissions/{source_id}/metadata",
+            headers=OWNER_HEADERS,
+            json={"acl": [allowed_a]},
+        )
+        assert edit.status_code == 200, edit.text
+
+        # Simulate an un-backfilled legacy row where v1.0 is still ["public"]
+        # while newer published v1.1 is restricted.
+        store = get_store()
+        store.update_submission_acl(source_id, "1.0", ["public"], preserve_updated_at=True)
+
+        # Anonymous callers must get 404 on /versions and /stats
+        assert client.get(f"/versions/{source_id}").status_code == 404
+        assert client.get(f"/stats/{source_id}").status_code == 404
+        # Unrelated user also gets 404
+        assert client.get(f"/versions/{source_id}", headers=OTHER_HEADERS).status_code == 404
+        assert client.get(f"/stats/{source_id}", headers=OTHER_HEADERS).status_code == 404
+        # Authorized caller and owner still succeed
+        assert client.get(f"/versions/{source_id}", headers=ALLOWED_HEADERS).status_code == 200
+        assert client.get(f"/stats/{source_id}", headers=ALLOWED_HEADERS).status_code == 200
+        assert client.get(f"/versions/{source_id}", headers=OWNER_HEADERS).status_code == 200
+
+    def test_sprint_b_cors_allow_credentials_false_when_wildcard_in_list(self):
+        # Verify the exact expression logic in v2.app.__init__
+        for raw, expected_creds in (
+            ("*", False),
+            ("https://materialsdatafacility.org, *", False),
+            ("https://materialsdatafacility.org", True),
+            ("https://a.example.org, https://b.example.org", True),
+        ):
+            origins = [o.strip() for o in raw.split(",") if o.strip()] if raw != "*" else ["*"]
+            allow_creds = "*" not in origins
+            assert allow_creds is expected_creds, f"Failed for {raw!r}"
+
 

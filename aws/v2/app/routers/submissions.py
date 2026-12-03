@@ -16,7 +16,11 @@ from v2.async_jobs import (
     enqueue_transfer_job,
 )
 from v2.dataset_card import build_dataset_card
-from v2.transfer import check_transfer_status, cleanup_transfer_acl
+from v2.transfer import (
+    NCSA_MDF_COLLECTION_UUID,
+    check_transfer_status,
+    cleanup_transfer_acl,
+)
 from v2.app.auth import (
     _caller_identity_ids,
     can_view_dataset,
@@ -186,17 +190,55 @@ def _authorize_stream_sources(auth: AuthContext, data_sources: List[str]) -> Non
         ensure_stream_owner_or_curator(auth, stream)
 
 
+_PUBLIC_NCSA_HTTPS_HOSTS = frozenset({"data.materialsdatafacility.org"})
+
+
+def _is_public_ncsa_data_source(uri: str) -> bool:
+    """True when ``uri`` references MDF's public NCSA storage (Globus or HTTPS)."""
+    if not isinstance(uri, str):
+        return False
+    lowered = uri.strip().lower()
+    if lowered.startswith("globus://"):
+        rest = lowered[len("globus://"):]
+        slash_idx = rest.find("/")
+        collection = rest[:slash_idx] if slash_idx > 0 else rest
+        return collection == NCSA_MDF_COLLECTION_UUID.lower()
+    if lowered.startswith("https://") or lowered.startswith("http://"):
+        parsed = urlparse(lowered)
+        host = (parsed.hostname or "").lower()
+        public_hosts = set(_PUBLIC_NCSA_HTTPS_HOSTS)
+        configured = os.environ.get("GLOBUS_HTTPS_SERVER", "").strip().lower()
+        if configured:
+            public_hosts.add(configured)
+        return host in public_hosts
+    return False
+
+
+def _version_tuple_key(version: Optional[str]) -> List[Tuple[int, int, str]]:
+    """Type-safe numeric-aware version ordering key ("10.0" > "2.0", handles "1.0-beta")."""
+    return [
+        (0, int(part), "") if part.isdigit() else (1, 0, part)
+        for part in str(version or "0").split(".")
+    ]
+
+
 def _is_public_acl(acl: Optional[List[str]]) -> bool:
-    return normalize_acl(acl) == list(DEFAULT_ACL)
+    return "public" in normalize_acl(acl)
 
 
 def _is_stricter_acl(old_acl: Optional[List[str]], new_acl: List[str]) -> bool:
-    """True when ``new_acl`` narrows visibility relative to ``old_acl``."""
-    old_norm = normalize_acl(old_acl) if old_acl is not None else []
+    """True when ``new_acl`` is restricted and strictly narrows ``old_acl``.
+
+    An unreadable ``old_acl`` (``None``) counts as broader (fail-closed) so
+    unreadable prior rows are tightened rather than skipped.
+    """
     new_norm = normalize_acl(new_acl)
-    if new_norm == list(DEFAULT_ACL):
+    if not new_norm or "public" in new_norm:
         return False
-    if old_norm == list(DEFAULT_ACL):
+    if old_acl is None:
+        return True
+    old_norm = normalize_acl(old_acl)
+    if "public" in old_norm:
         return True
     return bool(set(old_norm) - set(new_norm))
 
@@ -207,15 +249,52 @@ def _propagate_acl_to_prior_versions(
     exclude_version: str,
     effective_acl: List[str],
     now: str,
-) -> None:
-    """Retroactively apply a restricted ACL to all prior versions of ``source_id``."""
-    for prior in store.list_versions(source_id) or []:
-        if prior.get("version") == exclude_version:
-            continue
-        updated = dict(prior)
-        updated["acl"] = list(effective_acl)
-        updated["updated_at"] = now
-        store.upsert_submission(updated)
+) -> Dict[str, Any]:
+    """Tighten ACL on strictly older versions of ``source_id`` under ``publish_lock``.
+
+    Only updates strictly older versions (``_version_tuple_key(v) < current``)
+    whose existing ACL is broader than ``effective_acl`` (or unreadable ``None``),
+    so newer pending versions are never overwritten and narrower prior ACLs
+    (e.g. ``[A]`` when ``effective_acl`` is ``[A, B]``) are preserved.
+
+    Uses targeted ``update_submission_acl`` so concurrent counter/link-health
+    writes are never clobbered.
+    """
+    from v2.search import dataset_is_public
+
+    new_norm = normalize_acl(effective_acl)
+    if not new_norm or "public" in new_norm:
+        return {
+            "updated_versions": [],
+            "prior_published_was_public": False,
+            "latest_published": None,
+        }
+
+    current_key = _version_tuple_key(exclude_version)
+    with publish_lock(store, source_id):
+        all_versions = store.list_versions(source_id) or []
+        older = [
+            v for v in all_versions
+            if v.get("version") and _version_tuple_key(v["version"]) < current_key
+        ]
+        prior_published = [v for v in older if v.get("status") == "published"]
+        prior_published_was_public = any(dataset_is_public(v) for v in prior_published)
+        latest_published = (
+            max(prior_published, key=_version_sort_key) if prior_published else None
+        )
+        updated_versions: List[str] = []
+        for prior in older:
+            prior_ver = prior["version"]
+            prior_acl = resolve_record_acl(prior)
+            if _is_stricter_acl(prior_acl, new_norm):
+                store.update_submission_acl(source_id, prior_ver, new_norm, updated_at=now)
+                updated_versions.append(prior_ver)
+
+    return {
+        "updated_versions": updated_versions,
+        "prior_published_was_public": prior_published_was_public,
+        "latest_published": latest_published,
+    }
 
 
 def _refresh_public_indexes_after_visibility_change(source_id: str, reason: str) -> None:
@@ -550,7 +629,7 @@ _SENSITIVE_RECORD_FIELDS = frozenset({
     "publish_error", "publish_error_at",
     "transfer_status", "transfer_destination", "transfer_task_ids",
     "transfer_acl_rule_ids", "transfer_bytes_transferred",
-    "transfer_files_transferred",
+    "transfer_files_transferred", "transfer_initiated_at",
     "metadata_updated_at",
     "title_description_embedding", "embedding_model", "embedding_generated_at",
     # Now a top-level record attribute (v2.1 record shape). Serving it would
@@ -566,8 +645,9 @@ def _public_submission_view(record: Dict[str, Any]) -> Dict[str, Any]:
     Strips submitter identity/email, the curation history (curator ids, review
     notes and rejection reasons) and the internal transfer bookkeeping. Also
     drops the ACL — both the top-level ``acl`` attribute and the legacy
-    ``dataset_mdata.acl`` on un-backfilled rows — which would otherwise
-    enumerate the Globus identities a restricted dataset is shared with.
+    ``dataset_mdata.acl`` / ``dataset_mdata.mdf.acl`` on un-backfilled rows —
+    which would otherwise enumerate the Globus identities a restricted dataset
+    is shared with.
     """
     rec = _normalize_record(dict(record))
     public = {k: v for k, v in rec.items() if k not in _SENSITIVE_RECORD_FIELDS}
@@ -575,6 +655,14 @@ def _public_submission_view(record: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(mdata, dict):
         mdata = dict(mdata)
         mdata.pop("acl", None)
+        mdf_blob = mdata.get("mdf")
+        if isinstance(mdf_blob, dict):
+            mdf_blob = dict(mdf_blob)
+            mdf_blob.pop("acl", None)
+            if mdf_blob:
+                mdata["mdf"] = mdf_blob
+            else:
+                mdata.pop("mdf", None)
         public["dataset_mdata"] = mdata
     if "link_health" in public:
         # Outsiders get the aggregate only (status + checked_at); the per-URL
@@ -787,24 +875,39 @@ async def edit_metadata(
 
         store.put_submission(new_record)
 
-        # S1: When restricting ACL on a published dataset, retroactively
-        # propagate the stricter ACL to all prior versions so neither direct
-        # ?version= queries nor fallback reads can leak older public versions.
-        acl_became_stricter = acl_update is not None and _is_stricter_acl(existing_acl, effective_acl)
-        acl_became_non_public = (
-            acl_update is not None
-            and _is_public_acl(existing_acl)
-            and not _is_public_acl(effective_acl)
-        )
-        if acl_became_stricter:
-            _propagate_acl_to_prior_versions(store, source_id, new_version, effective_acl, now)
-            if requires_curation:
+        # S1 / Decision D3: When restricting ACL on a published dataset,
+        # retroactively propagate the stricter ACL to strictly older versions
+        # under publish_lock so neither direct ?version= queries nor fallback
+        # reads can leak older public versions.
+        if acl_update is not None and not _is_public_acl(effective_acl):
+            try:
+                prop = _propagate_acl_to_prior_versions(
+                    store, source_id, new_version, effective_acl, now
+                )
+            except PublishLockUnavailable:
+                raise HTTPException(
+                    503,
+                    "Dataset is currently publishing; retry restricting this dataset in a few seconds.",
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to propagate stricter ACL to prior versions for %s", source_id
+                )
+                raise HTTPException(
+                    500,
+                    "Failed to restrict prior versions of this dataset; please retry.",
+                )
+            if (
+                prop["updated_versions"]
+                and requires_curation
+                and prop["latest_published"] is not None
+            ):
                 # Re-ingest the currently published version with its tightened ACL
                 # immediately so Globus Search stops serving it publicly while the
                 # new version awaits curation.
-                _reconcile_search_after_removal(store, source_id, submission)
-        if acl_became_non_public:
-            _refresh_public_indexes_after_visibility_change(source_id, "acl_restricted")
+                _reconcile_search_after_removal(store, source_id, prop["latest_published"])
+            if prop["prior_published_was_public"] or _is_public_acl(existing_acl):
+                _refresh_public_indexes_after_visibility_change(source_id, "acl_restricted")
 
         if requires_curation:
             try:
@@ -854,6 +957,33 @@ async def edit_metadata(
     submission["updated_at"] = now
     submission["metadata_updated_at"] = now
     store.upsert_submission(submission)
+
+    # Decision D3: when tightening an in-place pending/rejected update to a
+    # restricted ACL, immediately propagate to strictly older versions and
+    # reconcile Search/public indexes rather than leaving older published
+    # versions public while this update awaits curation.
+    if acl_update is not None and not _is_public_acl(effective_acl):
+        try:
+            prop = _propagate_acl_to_prior_versions(
+                store, source_id, version, effective_acl, now
+            )
+        except PublishLockUnavailable:
+            raise HTTPException(
+                503,
+                "Dataset is currently publishing; retry restricting this dataset in a few seconds.",
+            )
+        except Exception:
+            logger.exception(
+                "Failed to propagate stricter ACL to prior versions for %s", source_id
+            )
+            raise HTTPException(
+                500,
+                "Failed to restrict prior versions of this dataset; please retry.",
+            )
+        if prop["updated_versions"] and prop["latest_published"] is not None:
+            _reconcile_search_after_removal(store, source_id, prop["latest_published"])
+        if prop["prior_published_was_public"]:
+            _refresh_public_indexes_after_visibility_change(source_id, "acl_restricted")
 
     return {
         "success": True,
@@ -1372,17 +1502,49 @@ async def submit(
     data_sources = flat.get("data_sources", [])
     _authorize_stream_sources(auth, data_sources)
 
-    # S4: Block external globus:// transfers to public /mdf_open/ storage for
-    # non-public datasets before persisting the submission.
+    # S4: Block external globus:// transfers to public /mdf_open/ storage and
+    # block references to public NCSA MDF storage (e.g. /tmp/_uploads/ or
+    # /mdf_open/ on NCSA_MDF_COLLECTION_UUID or data.materialsdatafacility.org)
+    # for restricted datasets before persisting the submission.
+    from v2.search import dataset_is_public
     from v2.transfer import extract_transfer_sources
 
+    is_public_submission = dataset_is_public({"acl": acl})
     transfer_sources = extract_transfer_sources(data_sources)
-    if transfer_sources and not _is_public_acl(acl):
+    if transfer_sources and not is_public_submission:
         raise HTTPException(
             400,
             "Restricted datasets cannot be transferred to public /mdf_open/ storage; "
             "host restricted data on a private collection or use an https:// reference.",
         )
+    if (
+        not is_public_submission
+        and (not update or has_new_data)
+        and any(_is_public_ncsa_data_source(src) for src in data_sources)
+    ):
+        raise HTTPException(
+            400,
+            "Restricted datasets cannot be stored on public NCSA MDF storage until "
+            "private storage is available; host restricted data on a private collection "
+            "or an external https:// reference.",
+        )
+
+    # Ownership follows the dataset's root version on updates (matching
+    # edit_metadata), so a curator submitting an update never locks the
+    # original owner out of editing or withdrawing the new version.
+    root_record = (
+        root_version_record(existing_versions) if (update and existing_versions) else None
+    )
+    if root_record and root_record.get("user_id"):
+        record_user_id = root_record["user_id"]
+        record_user_email = (
+            root_record.get("user_email")
+            if root_record["user_id"] != user_id
+            else (root_record.get("user_email") or user_email)
+        )
+    else:
+        record_user_id = user_id
+        record_user_email = user_email
 
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     record = {
@@ -1392,8 +1554,8 @@ async def submit(
         "source_name": submitted_source_name or source_id,
         "root_version": root_version_id,
         "acl": acl,
-        "user_id": user_id,
-        "user_email": user_email,
+        "user_id": record_user_id,
+        "user_email": record_user_email,
         "organization": organization,
         "status": "pending_curation",
         "dataset_mdata": json.dumps(flat),
@@ -1420,6 +1582,39 @@ async def submit(
     except Exception as exc:
         logger.exception("Failed to store submission")
         raise HTTPException(500, "Internal error while storing submission")
+
+    # Decision D3: immediately tighten strictly older versions when an update
+    # requests a stricter non-public ACL rather than leaving older versions
+    # public while the new version awaits curation.
+    if update and existing_versions and not _is_public_acl(acl):
+        current_key = _version_tuple_key(version)
+        any_broader = any(
+            _is_stricter_acl(resolve_record_acl(v), acl)
+            for v in existing_versions
+            if v.get("version") and _version_tuple_key(v["version"]) < current_key
+        )
+        if any_broader:
+            try:
+                prop = _propagate_acl_to_prior_versions(
+                    store, source_id, version, acl, now
+                )
+            except PublishLockUnavailable:
+                raise HTTPException(
+                    503,
+                    "Dataset is currently publishing; retry submitting this restriction in a few seconds.",
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to propagate stricter ACL to prior versions for %s", source_id
+                )
+                raise HTTPException(
+                    500,
+                    "Failed to restrict prior versions of this dataset; please retry.",
+                )
+            if prop["updated_versions"] and prop["latest_published"] is not None:
+                _reconcile_search_after_removal(store, source_id, prop["latest_published"])
+            if prop["prior_published_was_public"]:
+                _refresh_public_indexes_after_visibility_change(source_id, "acl_restricted")
 
     try:
         notify_curators_new_submission(record)
@@ -1506,6 +1701,14 @@ async def list_versions(
         )
     )
     if not is_privileged:
+        # Defense-in-depth (matching _newest_visible): if the newest published
+        # version is restricted and the caller cannot view it, hide all older
+        # versions too even if an older row has not been backfilled yet.
+        all_published = [v for v in versions if v.get("status") == "published"]
+        if all_published:
+            newest_pub = max(all_published, key=_version_sort_key)
+            if not can_view_dataset(auth, newest_pub):
+                raise HTTPException(404, "Dataset not found")
         versions = [v for v in versions if can_view_dataset(auth, v)]
         if not versions:
             raise HTTPException(404, "Dataset not found")
@@ -1570,10 +1773,15 @@ async def dataset_stats(
     """Public access/download stats for a published dataset."""
     _validate_source_id_path(source_id)
     canonical_source_id, versions = _versions_for_public_id(store, source_id)
-    published = [
-        v for v in versions
-        if v.get("status") == "published" and can_view_dataset(auth, v)
-    ]
+    all_published = [v for v in versions if v.get("status") == "published"]
+    if not all_published:
+        raise HTTPException(404, "No published dataset found")
+    # Defense-in-depth (matching _newest_visible): if the newest published
+    # version is not viewable by this caller, hide stats for older versions too.
+    newest_pub = max(all_published, key=_version_sort_key)
+    if not can_view_dataset(auth, newest_pub):
+        raise HTTPException(404, "No published dataset found")
+    published = [v for v in all_published if can_view_dataset(auth, v)]
     if not published:
         raise HTTPException(404, "No published dataset found")
 

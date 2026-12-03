@@ -92,11 +92,11 @@ def latest_version(items: List[Dict[str, Any]]) -> Optional[str]:
 
     def sort_key(value: str):
         parts = []
-        for part in value.split("."):
+        for part in str(value or "0").split("."):
             if part.isdigit():
-                parts.append(int(part))
+                parts.append((0, int(part), ""))
             else:
-                parts.append(part)
+                parts.append((1, 0, part))
         return parts
 
     versions_sorted = sorted(versions, key=sort_key)

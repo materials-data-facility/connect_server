@@ -1167,11 +1167,10 @@ class TestSubmitUpdatePermissions:
     def test_owner_keeps_control_after_curator_update(self, env):
         """Ownership follows the ROOT version, not the newest one.
 
-        Each new version record is stamped with the *updating* user's user_id,
-        so after a curator legitimately updates someone's dataset the newest
-        version carries the curator's id. The original submitter must still be
-        able to update their own dataset, and unrelated users must still be
-        blocked.
+        When a curator legitimately updates someone else's dataset, the new
+        version preserves the root owner's user_id (matching edit_metadata) so
+        the original submitter can still edit, withdraw, and submit further
+        updates on their own dataset, while unrelated users remain blocked.
         """
         client = TestClient(app)
 
@@ -1184,7 +1183,7 @@ class TestSubmitUpdatePermissions:
         os.environ["ALLOW_ALL_CURATORS"] = "false"
         os.environ["CURATOR_USER_IDS"] = "curator-user"
         try:
-            # Curator pushes v2.0 — record's user_id becomes curator-user
+            # Curator pushes v2.0 — record's user_id preserves root owner (test-user)
             resp = client.post(
                 "/submit",
                 headers=CURATOR_HEADERS,
@@ -1192,13 +1191,21 @@ class TestSubmitUpdatePermissions:
             )
             assert resp.status_code == 200, resp.json()
             assert resp.json()["version"] == "2.0"
-            # v2.0 is pending_curation, so read it as the curator
+            # v2.0 is pending_curation; both curator and root owner can inspect/edit it
             v20 = client.get(
                 f"/status/{source_id}", params={"version": "2.0"}, headers=CURATOR_HEADERS
             ).json()["submission"]
-            assert v20["user_id"] == "curator-user"
+            assert v20["user_id"] == "test-user"
 
-            # The original submitter must NOT be locked out of their dataset
+            # Original owner can edit the curator-submitted pending version directly
+            edit_resp = client.post(
+                f"/submissions/{source_id}/metadata",
+                headers=HEADERS,
+                json={"version": "2.0", "description": "Owner refinement of curator update"},
+            )
+            assert edit_resp.status_code == 200, edit_resp.text
+
+            # The original submitter must NOT be locked out of submitting further versions
             resp = client.post(
                 "/submit",
                 headers=HEADERS,

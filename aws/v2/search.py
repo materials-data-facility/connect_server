@@ -452,10 +452,11 @@ def search_semantic(query: str, limit: int = 20) -> Dict[str, Any]:
 
     try:
         query_vec = embed_text(query)
-    except EmbeddingError as exc:
+    except EmbeddingError:
+        logger.warning("Semantic search query embedding failed", exc_info=True)
         return {
             "available": False,
-            "reason": str(exc),
+            "reason": "Semantic search is temporarily unavailable.",
             "results": [],
             "total": 0,
         }

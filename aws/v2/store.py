@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from v2.config import AWS_REGION, DYNAMO_ENDPOINT_URL, DYNAMO_SUBMISSIONS_TABLE
-from v2.submission_utils import latest_version, normalize_record_shape
+from v2.submission_utils import latest_version, normalize_acl, normalize_record_shape
 
 logger = logging.getLogger(__name__)
 
@@ -267,6 +267,22 @@ class SubmissionStore:
     def update_status(self, source_id: str, version: str, status: str) -> None:
         raise NotImplementedError
 
+    def update_submission_acl(
+        self,
+        source_id: str,
+        version: str,
+        acl: List[str],
+        *,
+        updated_at: Optional[str] = None,
+        preserve_updated_at: bool = False,
+    ) -> None:
+        """Update only a record's top-level ``acl`` (and optionally ``updated_at``).
+
+        Targeted update avoids clobbering concurrent ``view_count``,
+        ``download_count``, ``link_health``, or profile writes.
+        """
+        raise NotImplementedError
+
     def list_by_user(
         self, user_id: str, limit: int = 50, start_key: Optional[Dict[str, Any]] = None
     ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
@@ -452,6 +468,33 @@ class DynamoSubmissionStore(SubmissionStore):
             Key={"source_id": source_id, "version": version},
             UpdateExpression=expression,
             ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues=values,
+        )
+
+    def update_submission_acl(
+        self,
+        source_id: str,
+        version: str,
+        acl: List[str],
+        *,
+        updated_at: Optional[str] = None,
+        preserve_updated_at: bool = False,
+    ) -> None:
+        _reject_reserved_version(version)
+        normalized = normalize_acl(acl)
+        if not normalized:
+            raise ValueError("acl must be a non-empty list of principals")
+        if preserve_updated_at:
+            expression = "SET acl = :acl"
+            values: Dict[str, Any] = {":acl": normalized}
+        else:
+            ts = updated_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            expression = "SET acl = :acl, updated_at = :updated_at"
+            values = {":acl": normalized, ":updated_at": ts}
+        self.table.update_item(
+            Key={"source_id": source_id, "version": version},
+            UpdateExpression=expression,
+            ConditionExpression="attribute_exists(source_id) AND attribute_exists(version)",
             ExpressionAttributeValues=values,
         )
 
@@ -1210,6 +1253,33 @@ class SqliteSubmissionStore(SubmissionStore):
                     version,
                 ),
             )
+
+    def update_submission_acl(
+        self,
+        source_id: str,
+        version: str,
+        acl: List[str],
+        *,
+        updated_at: Optional[str] = None,
+        preserve_updated_at: bool = False,
+    ) -> None:
+        _reject_reserved_version(version)
+        normalized = normalize_acl(acl)
+        if not normalized:
+            raise ValueError("acl must be a non-empty list of principals")
+        acl_json = json.dumps(normalized)
+        with self.conn:
+            if preserve_updated_at:
+                self.conn.execute(
+                    "UPDATE submissions SET acl = ? WHERE source_id = ? AND version = ?",
+                    (acl_json, source_id, version),
+                )
+            else:
+                ts = updated_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                self.conn.execute(
+                    "UPDATE submissions SET acl = ?, updated_at = ? WHERE source_id = ? AND version = ?",
+                    (acl_json, ts, source_id, version),
+                )
 
     @staticmethod
     def _page_offset(start_key: Optional[Dict[str, Any]]) -> int:

@@ -348,6 +348,7 @@ async def embedding_status(
     """Coverage report: which published datasets have embeddings, which don't."""
     from v2.embedding_snapshot import read_pointer
     from v2.embeddings import EMBEDDING_MODEL
+    from v2.search import dataset_is_public
 
     all_submissions = store.list_all(limit=100000)
 
@@ -362,6 +363,8 @@ async def embedding_status(
         if sub.get("status") != "published":
             continue
         if dataset_mdata_dict(sub).get("latest") is False:
+            continue
+        if not dataset_is_public(sub):
             continue
         total_published += 1
         emb = sub.get("title_description_embedding")

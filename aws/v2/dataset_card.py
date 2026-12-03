@@ -6,6 +6,7 @@ without downloading the full dataset or metadata.
 
 import json as _json
 import os
+import shlex
 from typing import Any, Dict, List, Optional
 
 from v2.link_health import public_link_health
@@ -281,29 +282,30 @@ def _loading_recipe(record: Dict[str, Any], meta: Any) -> Dict[str, str]:
     keys); everything else through ``mdf clone``, which is the only path that
     works for an arbitrary directory of files.
     """
-    source_id = record.get("source_id") or ""
+    source_id = str(record.get("source_id") or "")
     version = record.get("version")
-    version_kw = f', version="{version}"' if version else ""
+    version_str = str(version) if version is not None and str(version) != "" else ""
+    version_kw = f", version={_json.dumps(version_str)}" if version_str else ""
 
     if getattr(meta, "ml", None):
-        doi = record.get("doi") or record.get("dataset_doi") or source_id
+        doi = str(record.get("doi") or record.get("dataset_doi") or source_id)
         python = (
             "# pip install foundry-ml\n"
             "from foundry import Foundry\n\n"
             "f = Foundry()\n"
-            f'ds = f.get_dataset("{doi}"{version_kw})\n'
+            f"ds = f.get_dataset({_json.dumps(doi)}{version_kw})\n"
             'X, y = ds.get_as_dict()["train"]'
         )
-        shell = f"pip install foundry-ml"
+        shell = "pip install foundry-ml"
     else:
         python = (
             "# pip install mdf-cli\n"
             "from mdf import MDFAgent\n\n"
             "agent = MDFAgent()\n"
-            f'agent.clone("{source_id}"{version_kw})'
+            f"agent.clone({_json.dumps(source_id)}{version_kw})"
         )
-        version_flag = f" --version {version}" if version else ""
-        shell = f"pip install mdf-cli && mdf clone {source_id}{version_flag}"
+        version_flag = f" --version {shlex.quote(version_str)}" if version_str else ""
+        shell = f"pip install mdf-cli && mdf clone {shlex.quote(source_id)}{version_flag}"
     return {"python": python, "shell": shell}
 
 

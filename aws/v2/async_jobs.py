@@ -696,28 +696,33 @@ def _propagate_stricter_acl_on_publish(
     submission: Dict[str, Any],
     all_versions: list,
 ) -> bool:
-    """Propagate a stricter ACL on the newly published version to all prior versions.
+    """Propagate a stricter ACL on the newly published version to strictly older versions.
 
     Mirrors ``edit_metadata``'s retroactive ACL tightening for updates that go
     through ``POST /submit (update=True) -> POST /curation/{id}/approve``.
-    Returns True if any prior published version was publicly visible and the
-    dataset is now non-public (so callers know to invalidate public indexes
-    and rebuild the embedding snapshot).
+    Only touches versions strictly older than ``current_version`` whose ACL is
+    broader than ``submission``'s (or unreadable ``None``), so newer pending
+    versions are never overwritten and narrower prior ACLs are preserved.
+    Returns True if any strictly older published version was publicly visible
+    and the dataset is now non-public (so callers know to invalidate public
+    indexes and rebuild the embedding snapshot).
     """
     from v2.search import dataset_is_public
-    from v2.submission_utils import DEFAULT_ACL, normalize_acl, resolve_record_acl
+    from v2.submission_utils import normalize_acl, resolve_record_acl
 
     new_acl = resolve_record_acl(submission)
     if new_acl is None:
         return False
     new_norm = normalize_acl(new_acl)
-    if not new_norm or new_norm == list(DEFAULT_ACL):
+    if not new_norm or "public" in new_norm:
         return False
 
+    current_key = _version_sort_key(current_version)
     prior_versions = [
         v_record
         for v_record in (all_versions or [])
-        if v_record.get("version") and v_record.get("version") != current_version
+        if v_record.get("version")
+        and _version_sort_key(v_record["version"]) < current_key
     ]
     if not prior_versions:
         return False
@@ -727,27 +732,29 @@ def _propagate_stricter_acl_on_publish(
         for v_record in prior_versions
     )
 
-    any_stricter = False
-    for v_record in prior_versions:
-        prior_acl = resolve_record_acl(v_record)
-        prior_norm = normalize_acl(prior_acl) if prior_acl is not None else []
-        if prior_norm == list(DEFAULT_ACL) or bool(set(prior_norm) - set(new_norm)):
-            any_stricter = True
-            break
+    def _prior_is_broader(prior_acl: Optional[List[str]]) -> bool:
+        if prior_acl is None:
+            return True
+        prior_norm = normalize_acl(prior_acl)
+        if "public" in prior_norm:
+            return True
+        return bool(set(prior_norm) - set(new_norm))
 
-    if any_stricter:
-        now = _utc_now()
-        for v_record in prior_versions:
-            v = v_record.get("version")
-            latest_copy = store.get_submission(source_id, v) or dict(v_record)
-            latest_copy["acl"] = list(new_norm)
-            latest_copy["updated_at"] = now
-            store.upsert_submission(latest_copy)
+    now = _utc_now()
+    updated_count = 0
+    for v_record in prior_versions:
+        v = v_record["version"]
+        latest_copy = store.get_submission(source_id, v) or v_record
+        if _prior_is_broader(resolve_record_acl(latest_copy)):
+            store.update_submission_acl(source_id, v, new_norm, updated_at=now)
+            updated_count += 1
+
+    if updated_count:
         logger.info(
             "Retroactively propagated restricted ACL from %s v%s to %d prior version(s)",
             source_id,
             current_version,
-            len(prior_versions),
+            updated_count,
         )
 
     return prior_published_was_public and not dataset_is_public(submission)
@@ -1143,6 +1150,28 @@ def _publish_under_lock(store, source_id: str, version: str, mint_doi: bool) -> 
         except Exception:
             logger.warning("Failed to update prior version latest flags for %s", source_id, exc_info=True)
 
+    # Step 3b (S1): If this version tightens ACL relative to strictly older
+    # versions, retroactively propagate the stricter ACL BEFORE marking this
+    # version published. Do NOT swallow propagation errors — fail/retry the
+    # publish job rather than publishing with stale public older versions.
+    became_non_public = False
+    if owns_entry and len(all_versions) > 1:
+        try:
+            became_non_public = _propagate_stricter_acl_on_publish(
+                store, source_id, version, submission, all_versions,
+            )
+        except Exception as exc:
+            error = f"prior-version ACL propagation failed: {exc}"
+            logger.warning("ACL propagation failed for %s v%s: %s", source_id, version, error)
+            _record_publish_failure(store, submission, error)
+            result["success"] = False
+            result["status"] = submission.get("status")
+            result["error"] = error
+            raise JobExecutionError(
+                f"Publish failed for {source_id} v{version}: {error}",
+                result=result,
+            ) from exc
+
     # Step 4: Update status to published
     now = _utc_now()
     submission["status"] = "published"
@@ -1153,35 +1182,21 @@ def _publish_under_lock(store, source_id: str, version: str, mint_doi: bool) -> 
     submission.pop("publish_error_at", None)
     store.upsert_submission(submission)
 
-    # Step 4b (S1): If this newly published version tightens ACL relative to
-    # prior versions (e.g. POST /submit update=True with restricted acl ->
-    # curator approve), retroactively propagate the stricter ACL to all prior
-    # versions and refresh public author/embedding indexes if it was public.
-    if owns_entry and len(all_versions) > 1:
-        try:
-            became_non_public = _propagate_stricter_acl_on_publish(
-                store, source_id, version, submission, all_versions,
-            )
-            if became_non_public:
-                from v2.search import invalidate_author_index
+    if became_non_public:
+        from v2.search import invalidate_author_index
 
-                try:
-                    invalidate_author_index()
-                except Exception:
-                    logger.warning(
-                        "Failed to invalidate author index for %s after ACL restriction",
-                        source_id, exc_info=True,
-                    )
-                try:
-                    enqueue_snapshot_build_job()
-                except Exception:
-                    logger.warning(
-                        "Failed to enqueue embedding snapshot rebuild for %s after ACL restriction",
-                        source_id, exc_info=True,
-                    )
+        try:
+            invalidate_author_index()
         except Exception:
             logger.warning(
-                "Failed to propagate stricter ACL to prior versions for %s",
+                "Failed to invalidate author index for %s after ACL restriction",
+                source_id, exc_info=True,
+            )
+        try:
+            enqueue_snapshot_build_job()
+        except Exception:
+            logger.warning(
+                "Failed to enqueue embedding snapshot rebuild for %s after ACL restriction",
                 source_id, exc_info=True,
             )
 

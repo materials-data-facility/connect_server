@@ -41,9 +41,15 @@ SAFETY
   * Dry run by default; ``--execute`` writes, and prod also needs
     ``--allow-prod``.
   * Each dataset is rewritten under its publish lock (the same lock the publish
-    worker holds), and each row is re-read inside the lock immediately before
-    the write, so a concurrent publish or edit is never clobbered. A dataset
-    whose lock is busy is reported as ``locked`` and can be re-run.
+    worker holds), each row is re-read inside the lock immediately before the
+    write, and writes use targeted ``update_submission_acl`` (updating only the
+    ``acl`` attribute without bumping ``updated_at``) so concurrent
+    ``view_count``, ``download_count``, ``link_health``, or metadata updates
+    are never clobbered. A dataset whose lock is busy is reported as ``locked``
+    and can be re-run.
+  * Per-dataset errors are captured in ``errors`` so a single transient failure
+    never aborts before printing the report. Exits non-zero when any dataset is
+    unreadable, errored, or locked during ``--execute``.
   * Idempotent: a second run reports nothing to change.
 
 USAGE
@@ -60,7 +66,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -68,23 +74,30 @@ STORE_SCAN_LIMIT = 1_000_000
 DEFAULT_LOCK_WAIT_SECONDS = 10.0
 
 
-def _version_key(value: Any) -> List[Any]:
-    return [int(p) if p.isdigit() else p for p in str(value).split(".")]
+def _version_key(value: Any) -> List[Tuple[int, int, str]]:
+    return [
+        (0, int(p), "") if p.isdigit() else (1, 0, p)
+        for p in str(value or "0").split(".")
+    ]
 
 
 def _is_broader(prior_acl: Optional[List[str]], target_acl: List[str]) -> bool:
     """True when ``prior_acl`` lets in someone ``target_acl`` does not.
 
     An unreadable prior ACL (``None``) counts as broader: fail closed.
+    A ``target_acl`` containing ``"public"`` is never considered narrower.
     """
-    from v2.submission_utils import DEFAULT_ACL, normalize_acl
+    from v2.submission_utils import normalize_acl
 
+    target_norm = normalize_acl(target_acl)
+    if not target_norm or "public" in target_norm:
+        return False
     if prior_acl is None:
         return True
     prior_norm = normalize_acl(prior_acl)
-    if prior_norm == list(DEFAULT_ACL):
+    if "public" in prior_norm:
         return True
-    return bool(set(prior_norm) - set(normalize_acl(target_acl)))
+    return bool(set(prior_norm) - set(target_norm))
 
 
 def plan_dataset(versions: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -95,7 +108,7 @@ def plan_dataset(versions: List[Dict[str, Any]]) -> Dict[str, Any]:
     ``consistent`` or ``update``, and ``versions`` lists the version strings
     that would get ``target_acl``.
     """
-    from v2.submission_utils import DEFAULT_ACL, normalize_acl, resolve_record_acl
+    from v2.submission_utils import normalize_acl, resolve_record_acl
 
     published = [v for v in versions if v.get("status") == "published" and v.get("version")]
     if not published:
@@ -106,7 +119,7 @@ def plan_dataset(versions: List[Dict[str, Any]]) -> Dict[str, Any]:
     if target is None:
         return {"action": "unreadable", "target_acl": None, "versions": []}
     target = normalize_acl(target)
-    if not target or target == list(DEFAULT_ACL):
+    if not target or "public" in target:
         return {"action": "public", "target_acl": target, "versions": []}
 
     newest_key = _version_key(newest["version"])
@@ -142,9 +155,12 @@ def _apply_dataset(store, source_id: str, lock_wait_seconds: float) -> Dict[str,
                     continue
                 if not _is_broader(resolve_record_acl(row), fresh_plan["target_acl"]):
                     continue
-                row = dict(row)
-                row["acl"] = list(fresh_plan["target_acl"])
-                store.upsert_submission(row)
+                store.update_submission_acl(
+                    source_id,
+                    version,
+                    fresh_plan["target_acl"],
+                    preserve_updated_at=True,
+                )
                 written.append(version)
             return {"status": "written", "versions": written, "target_acl": fresh_plan["target_acl"]}
     except PublishLockUnavailable:
@@ -172,8 +188,13 @@ def backfill(
     counts = {"public": 0, "unpublished": 0, "unreadable": 0, "consistent": 0, "update": 0}
     planned: List[Dict[str, Any]] = []
     unreadable: List[str] = []
+    errors: List[Dict[str, str]] = []
     for source_id in sorted(by_source):
-        plan = plan_dataset(by_source[source_id])
+        try:
+            plan = plan_dataset(by_source[source_id])
+        except Exception as exc:
+            errors.append({"source_id": source_id, "error": str(exc)})
+            continue
         counts[plan["action"]] += 1
         if plan["action"] == "unreadable":
             unreadable.append(source_id)
@@ -200,12 +221,17 @@ def backfill(
         written = 0
         locked: List[str] = []
         for item in planned:
-            outcome = _apply_dataset(store, item["source_id"], lock_wait_seconds)
+            try:
+                outcome = _apply_dataset(store, item["source_id"], lock_wait_seconds)
+            except Exception as exc:
+                errors.append({"source_id": item["source_id"], "error": str(exc)})
+                continue
             if outcome["status"] == "locked":
                 locked.append(item["source_id"])
             written += len(outcome["versions"])
         report["versions_written"] = written
         report["locked_source_ids"] = locked
+    report["errors"] = errors
     return report
 
 
@@ -261,6 +287,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not args.execute:
             print("DRY RUN: pass --execute to write.")
 
+    if report.get("unreadable_source_ids") or report.get("errors"):
+        return 1
     if args.execute and report.get("locked_source_ids"):
         return 1
     return 0
