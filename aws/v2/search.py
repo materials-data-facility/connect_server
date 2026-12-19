@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import HTTPException
 
 from v2.metadata import license_display, parse_metadata
+from v2.read_cache import get_cached_search, get_pending_views, set_cached_search
 from v2.submission_utils import dataset_mdata_dict, latest_version, resolve_record_acl
 from v2.store import get_store
 from v2.stream_store import get_stream_store
@@ -299,6 +300,110 @@ def _format_stream_result(stream: Dict[str, Any], score: float) -> Dict[str, Any
     }
 
 
+def _canonical_search_cache_key(
+    client: Any,
+    engine_query: str,
+    limit: int,
+    offset: int,
+    filters: Optional[Dict[str, list]],
+    sort_clause: Optional[List[Dict[str, str]]],
+) -> Tuple[Any, ...]:
+    """Deterministic cache key for public dataset search/browse queries."""
+    if type(client).__name__ == "GlobusSearchClient":
+        client_scope: Any = (
+            "globus",
+            getattr(client, "index_id", ""),
+            bool(getattr(client, "test_mode", False)),
+        )
+    else:
+        client_scope = (type(client).__name__, id(client))
+
+    norm_filters = (
+        tuple(
+            (str(k), tuple(sorted(str(v) for v in (vals or []))))
+            for k, vals in sorted(filters.items())
+        )
+        if filters
+        else ()
+    )
+    norm_sort = (
+        tuple((str(c.get("field_name") or ""), str(c.get("order") or "")) for c in sort_clause)
+        if sort_clause
+        else ()
+    )
+    return ("search", client_scope, engine_query.strip(), norm_filters, norm_sort, int(offset), int(limit))
+
+
+def _load_fallback_public_datasets(store: Any, limit: int) -> List[Dict[str, Any]]:
+    """Load newest published public records for DynamoDB fallback search.
+
+    Uses the projected scan (omitting 15KB embeddings & profiles) and caches
+    the filtered public corpus in ``read_cache`` for real ``SubmissionStore``
+    instances so a Globus Search outage does not trigger a full-table scan on
+    every incoming learner request.
+    """
+    cache_key = None
+    if hasattr(store, "_cache_scope"):
+        cache_key = ("fallback_corpus", store._cache_scope(), int(limit))
+        cached = get_cached_search(cache_key)
+        if cached is not None:
+            return cached
+
+    if hasattr(store, "list_public_search_candidates"):
+        all_submissions = store.list_public_search_candidates(limit=limit)
+    else:
+        all_submissions = store.list_all(limit=limit)
+
+    public_newest = [
+        record
+        for record in _newest_published_per_dataset(all_submissions)
+        if _is_public_dataset(record)
+    ]
+    if cache_key is not None:
+        set_cached_search(cache_key, public_newest)
+    return public_newest
+
+
+def _hydrate_search_covers(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Batch-attach cover photo thumbnails to dataset search results via one store read.
+
+    Always produces fresh shallow copies so cached search payloads are never
+    mutated and presigned S3 URLs are freshly signed per response.
+    """
+    source_ids = [
+        str(r["source_id"])
+        for r in results
+        if isinstance(r, dict)
+        and r.get("source_id")
+        and r.get("type", "dataset") == "dataset"
+    ]
+    if not source_ids:
+        return results
+    try:
+        from v2.covers import build_cover_photo_view
+
+        covers = get_store().get_covers(source_ids)
+    except Exception:
+        logger.debug("Cover hydration for search results failed", exc_info=True)
+        return results
+
+    if not covers:
+        return results
+
+    hydrated: List[Dict[str, Any]] = []
+    for row in results:
+        sid = row.get("source_id") if isinstance(row, dict) else None
+        cover = covers.get(str(sid)) if sid else None
+        view = build_cover_photo_view(cover, str(sid), search_only=True) if cover else None
+        if view:
+            copy_row = dict(row)
+            copy_row["cover_photo"] = view
+            hydrated.append(copy_row)
+        else:
+            hydrated.append(row)
+    return hydrated
+
+
 def search_datasets(
     query: str,
     limit: int = 20,
@@ -311,30 +416,47 @@ def search_datasets(
     An empty ``query`` is a browse request: every published dataset matches and
     the ordering comes entirely from ``sort``.
 
-    Tries Globus Search faceted_search first. Falls back to local DynamoDB
-    scan if Globus Search is unavailable. The fallback only returns published
-    datasets and does not support facets or filters.
+    Tries Globus Search faceted_search first (with bounded public-only TTL
+    caching for repeated browse/query traffic). Falls back to local DynamoDB
+    projected scan if Globus Search is unavailable. The fallback only returns
+    published public datasets and does not support facets or filters.
     """
     browsing = not (query or "").strip()
     engine_query = BROWSE_QUERY if browsing else query
+    sort_clause = resolve_sort(sort)
 
     # Try Globus Search first (faceted)
     try:
         from v2.search_client import get_search_client
         client = get_search_client()
+        cache_key = _canonical_search_cache_key(
+            client, engine_query, limit, offset, filters, sort_clause
+        )
+        cached = get_cached_search(cache_key)
+        if cached is not None:
+            return {
+                **cached,
+                "results": _hydrate_search_covers(cached.get("results", [])),
+            }
+
         result = client.faceted_search(
             engine_query, limit=limit, offset=offset, filters=filters,
-            sort=resolve_sort(sort),
+            sort=sort_clause,
         )
         if result.get("success"):
             # For mock clients (no data ingested), fall through to DynamoDB
             # so dev/test can search SQLite records. For real Globus Search,
             # trust the result even when empty (e.g. offset past all results).
             if result.get("results") or not result.get("mock"):
-                return {
+                payload = {
                     "results": result.get("results", []),
                     "total": result.get("total", 0),
                     "facets": result.get("facets", {}),
+                }
+                set_cached_search(cache_key, payload)
+                return {
+                    **payload,
+                    "results": _hydrate_search_covers(payload["results"]),
                 }
         else:
             error = str(result.get("error") or "")
@@ -349,19 +471,17 @@ def search_datasets(
     except Exception:
         logger.warning("Globus Search unavailable, falling back to local scan", exc_info=True)
 
-    # Fallback: local DynamoDB scan (no faceting)
+    # Fallback: local DynamoDB projected scan (no faceting), cached per TTL
     if filters:
         raise HTTPException(503, "Filtered search is unavailable while Globus Search is down")
     store = get_store()
     # A fixed ceiling: the router caps offset+limit, and scoring/sorting needs
     # the whole (bounded) candidate set, not just the first page's worth.
-    all_submissions = store.list_all(limit=SEARCH_MAX_DATASET_SCAN)
+    public_datasets = _load_fallback_public_datasets(store, limit=SEARCH_MAX_DATASET_SCAN)
 
     results = []
-    for record in _newest_published_per_dataset(all_submissions):
-        # ACL parity with the Globus path: that index only returns a restricted
-        # dataset to an identity in its visible_to list, so this unauthenticated
-        # fallback must not surface non-public datasets either.
+    for record in public_datasets:
+        # Defense-in-depth ACL parity with the Globus path.
         if not _is_public_dataset(record):
             continue
         if browsing:
@@ -373,13 +493,23 @@ def search_datasets(
         if score > 0:
             results.append((score, record))
 
-    if resolve_sort(sort) is _MOST_VIEWED_SORT:
-        # The store holds the live counter, so the fallback needs no index.
+    if sort_clause is _MOST_VIEWED_SORT:
+        # The store holds the live counter (plus any buffered pending views).
+        store_scope = store._cache_scope() if hasattr(store, "_cache_scope") else None
+
+        def _effective_views(rec: Dict[str, Any]) -> int:
+            base = int(rec.get("view_count") or 0)
+            if store_scope is None:
+                return base
+            return base + get_pending_views(
+                store_scope, str(rec.get("source_id") or ""), str(rec.get("version") or "")
+            )
+
         results.sort(
-            key=lambda x: (int(x[1].get("view_count") or 0), _record_recency(x[1])),
+            key=lambda x: (_effective_views(x[1]), _record_recency(x[1])),
             reverse=True,
         )
-    elif browsing or resolve_sort(sort) is _RECENCY_SORT:
+    elif browsing or sort_clause is _RECENCY_SORT:
         results.sort(key=lambda x: _record_recency(x[1]), reverse=True)
     else:
         results.sort(key=lambda x: x[0], reverse=True)
@@ -387,7 +517,7 @@ def search_datasets(
     page = results[offset:offset + limit]
 
     return {
-        "results": [_format_dataset_result(r, s) for s, r in page],
+        "results": _hydrate_search_covers([_format_dataset_result(r, s) for s, r in page]),
         "total": total,
         "facets": {},
     }
@@ -410,6 +540,11 @@ def search_streams(
     auth: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """Search across streams visible to the current caller."""
+    # Streams are owner/curator-only (_stream_visible_to_auth always returns
+    # False for anonymous callers), so skip the full-table streams scan entirely
+    # on unauthenticated searches.
+    if not auth:
+        return []
     stream_store = get_stream_store()
     all_streams = stream_store.list_all(limit=max(limit, SEARCH_MAX_STREAM_SCAN))
 
@@ -489,7 +624,7 @@ def search_semantic(query: str, limit: int = 20) -> Dict[str, Any]:
         "snapshot_built_at": snapshot.built_at,
         "snapshot_count": snapshot.count,
         "total": len(results),
-        "results": results,
+        "results": _hydrate_search_covers(results),
     }
 
 
@@ -674,7 +809,10 @@ def build_author_index(limit: int = 100000) -> Dict[str, Any]:
     fallback and the Globus index's ``visible_to``.
     """
     store = get_store()
-    all_subs = store.list_all(limit=limit)
+    if hasattr(store, "list_public_search_candidates"):
+        all_subs = store.list_public_search_candidates(limit=limit)
+    else:
+        all_subs = store.list_all(limit=limit)
 
     author_to_rows: Dict[str, List[Dict[str, Any]]] = {}
     source_to_authors: Dict[str, List[str]] = {}
@@ -687,7 +825,12 @@ def build_author_index(limit: int = 100000) -> Dict[str, Any]:
         if dataset_mdata_dict(record).get("latest") is False:
             continue
 
-        keys = _author_keys_for_record(record)
+        meta = parse_metadata(record)
+        keys = []
+        for author in meta.authors:
+            key = normalize_author_key(author.model_dump())
+            if key:
+                keys.append(key)
         if not keys:
             continue
 
@@ -695,7 +838,6 @@ def build_author_index(limit: int = 100000) -> Dict[str, Any]:
         if source_id:
             source_to_authors[source_id] = keys
 
-        meta = parse_metadata(record)
         row = {
             "source_id": source_id,
             "version": record.get("version"),

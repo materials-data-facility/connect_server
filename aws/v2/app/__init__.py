@@ -4,6 +4,7 @@ import uuid
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 
 from v2.app.auth import get_auth, is_curator, is_submitter
@@ -20,6 +21,7 @@ _OPENAPI_TAGS = [
     {"name": "cards", "description": "Dataset cards, detail slugs, and formatted citations."},
     {"name": "search", "description": "Full-text, faceted, semantic, and related-dataset discovery."},
     {"name": "preview", "description": "Dataset file listings and tabular/text data previews."},
+    {"name": "covers", "description": "Dataset cover photo uploads, selection, and serving."},
     {"name": "curation", "description": "Curator review queue, approval, and rejection workflows."},
     {"name": "admin", "description": "Curator administration for sync, embeddings, and link health."},
 ]
@@ -39,13 +41,16 @@ _cors_origins = [o.strip() for o in _cors_raw.split(",") if o.strip()] if _cors_
 _cors_allow_credentials = "*" not in _cors_origins
 
 configure_app_middleware(app)
+# Compress JSON responses >= 1 KB before CORS wraps them (Starlette runs
+# middleware in LIFO order: CORS outermost -> GZip -> security/logging).
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 # Register CORSMiddleware AFTER configure_app_middleware: Starlette applies
 # middleware in LIFO order, so CORS runs outermost — OPTIONS preflights do not
 # consume rate-limit quota and early 413/429 responses carry CORS headers.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_cors_origins,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-User-Id", "X-User-Email", "X-User-Name", "X-Globus-Token", "X-MDF-Token", "X-Groups-Token"],
     allow_credentials=_cors_allow_credentials,
 )
@@ -58,6 +63,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     return JSONResponse(
         status_code=500,
         content={"detail": "Internal server error", "request_id": request_id},
+        headers={"Cache-Control": "private, no-store"},
     )
 
 
@@ -85,7 +91,7 @@ async def auth_check(
     }
 
 
-from v2.app.routers import submissions, search, cards, curation, preview, admin  # noqa: E402
+from v2.app.routers import submissions, search, cards, curation, preview, admin, covers  # noqa: E402
 # from v2.app.routers import streams  # noqa: E402  — disabled until stream feature is ready
 # from v2.app.routers import files  # noqa: E402  — disabled until stream feature is ready
 
@@ -96,4 +102,5 @@ app.include_router(search.router, tags=["search"])
 app.include_router(cards.router, tags=["cards"])
 app.include_router(curation.router, tags=["curation"])
 app.include_router(preview.router, tags=["preview"])
+app.include_router(covers.router, tags=["covers"])
 app.include_router(admin.router, tags=["admin"])

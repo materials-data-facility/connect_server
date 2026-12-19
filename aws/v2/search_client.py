@@ -37,6 +37,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from v2.metadata import dedupe_keywords, normalize_license
+from v2.read_cache import invalidate_search
 from v2.submission_utils import (
     record_legacy_source_id,
     record_previous_version,
@@ -388,6 +389,7 @@ class GlobusSearchClient:
         self.index_id = index_id
         self.test_mode = test_mode
         self._client = None
+        self._read_client = None
 
     def _get_client(self):
         if self._client is not None:
@@ -662,6 +664,7 @@ class GlobusSearchClient:
             return {"success": False, "confirmed": False, "error": str(exc)}
 
         if wait_seconds <= 0:
+            invalidate_search()
             return {"success": True, "task_id": task_id, "confirmed": False}
 
         if not task_id:
@@ -698,6 +701,8 @@ class GlobusSearchClient:
                 "Globus Search ingest not confirmed for %s: %s",
                 submission.get("source_id"), outcome["error"],
             )
+        else:
+            invalidate_search()
         return outcome
 
     def batch_ingest(
@@ -750,6 +755,9 @@ class GlobusSearchClient:
                 for sub in batch:
                     errors.append({"source_id": sub.get("source_id"), "error": str(exc)})
 
+        if ingested > 0:
+            invalidate_search()
+
         return {
             "success": len(errors) == 0,
             "total": total,
@@ -765,19 +773,24 @@ class GlobusSearchClient:
 
         try:
             client.delete_entry(self.index_id, subject)
+            invalidate_search()
             return {"success": True, "source_id": source_id}
         except Exception as exc:
             logger.exception("Globus Search delete failed for %s", source_id)
             return {"success": False, "error": str(exc)}
 
     def _get_read_client(self):
-        """Return an unauthenticated SearchClient for public index reads.
+        """Return a pooled unauthenticated SearchClient for public index reads.
 
         The MDF Search index is public, so queries do not require credentials.
         Only ingest/delete operations use the authenticated client from _get_client().
         """
+        if self._read_client is not None:
+            return self._read_client
         import globus_sdk
-        return _build_search_client(globus_sdk)
+
+        self._read_client = _build_search_client(globus_sdk)
+        return self._read_client
 
     def search(self, query: str, limit: int = 20, offset: int = 0) -> Dict[str, Any]:
         """Search the Globus Search index."""
@@ -918,6 +931,7 @@ class MockGlobusSearchClient:
             entry = self.build_gmeta_entry(submission, version_count=version_count)
             self._entries[entry["subject"]] = entry
             self._tasks[task_id] = {"task_id": task_id, "state": "PENDING"}
+            invalidate_search()
             return {
                 "success": True,
                 "mock": True,
@@ -956,6 +970,7 @@ class MockGlobusSearchClient:
         entry = self.build_gmeta_entry(submission, version_count=version_count)
         self._entries[entry["subject"]] = entry
         self._tasks[task_id] = {"task_id": task_id, "state": "SUCCESS"}
+        invalidate_search()
         return {
             "success": True,
             "mock": True,
@@ -985,6 +1000,7 @@ class MockGlobusSearchClient:
     def delete_entry(self, source_id: str) -> Dict[str, Any]:
         subject = f"{_detail_base()}/{source_id}"
         self._entries.pop(subject, None)
+        invalidate_search()
         return {"success": True, "mock": True, "source_id": source_id}
 
     def search(self, query: str, limit: int = 20, offset: int = 0) -> Dict[str, Any]:
@@ -1215,18 +1231,22 @@ def _clean_facet_buckets(buckets: List[Dict[str, Any]], name: str) -> List[Dict[
     return cleaned
 
 
-# Singleton for mock client to persist in-memory state within a Lambda invocation
+# Singleton for mock client and pooled real clients within a Lambda container
 _mock_client: Optional[MockGlobusSearchClient] = None
+_real_clients: Dict[tuple, GlobusSearchClient] = {}
+_REAL_CLIENTS_MAXSIZE = 8
 
 
 def reset_search_client() -> None:
-    """Drop the cached mock client (test helper: gives each test a clean index)."""
+    """Drop cached search clients and clear search cache (test helper)."""
     global _mock_client
     _mock_client = None
+    _real_clients.clear()
+    invalidate_search()
 
 
 def get_search_client(test_mode: bool = False) -> Any:
-    """Factory: returns GlobusSearchClient or MockGlobusSearchClient."""
+    """Factory: returns pooled GlobusSearchClient or MockGlobusSearchClient."""
     global _mock_client
 
     use_mock = os.environ.get("USE_MOCK_SEARCH", "true").lower() == "true"
@@ -1247,4 +1267,12 @@ def get_search_client(test_mode: bool = False) -> Any:
             _mock_client = MockGlobusSearchClient(test_mode=test_mode)
         return _mock_client
 
-    return GlobusSearchClient(index_id=index_id, test_mode=test_mode)
+    key = (index_id, bool(test_mode))
+    cached = _real_clients.get(key)
+    if cached is not None:
+        return cached
+    client = GlobusSearchClient(index_id=index_id, test_mode=test_mode)
+    if len(_real_clients) >= _REAL_CLIENTS_MAXSIZE:
+        _real_clients.pop(next(iter(_real_clients)))
+    _real_clients[key] = client
+    return client

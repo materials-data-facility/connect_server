@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
 from v2.async_jobs import (
     dispatch_publish_job,
@@ -34,6 +34,13 @@ from v2.app.auth import (
     require_submitter,
 )
 from v2.app.deps import get_submission_store
+from v2.app.middleware import (
+    CACHE_CONTROL_PUBLIC_DEFAULT,
+    CACHE_CONTROL_PUBLIC_IMMUTABLE,
+    build_public_json_response,
+    is_public_cache_eligible,
+    is_public_published_record,
+)
 from v2.app.models import (
     AuthContext,
     DeleteSubmissionRequest,
@@ -1142,6 +1149,19 @@ async def delete_submission(
     submission["updated_at"] = now
     store.upsert_submission(submission)
 
+    # Remove dataset-level cover photo once every version is deleted.
+    try:
+        remaining = [
+            v for v in store.list_versions(source_id)
+            if v.get("status") != "deleted"
+        ]
+        if not remaining:
+            from v2.covers import remove_cover
+
+            remove_cover(store, source_id)
+    except Exception:
+        logger.debug("Best-effort cover cleanup failed for %s", source_id, exc_info=True)
+
     search_reconcile = None
     if was_published:
         search_reconcile = _reconcile_search_after_removal(store, source_id, submission)
@@ -1224,6 +1244,7 @@ def _reconcile_search_after_removal(
 
 @router.get("/versions/{source_id}/diff")
 async def version_diff(
+    request: Request,
     source_id: str,
     from_version: Optional[str] = Query(None, alias="from"),
     to_version: Optional[str] = Query(None, alias="to"),
@@ -1280,7 +1301,7 @@ async def version_diff(
         else:
             unchanged.append(key)
 
-    return {
+    payload = {
         "success": True,
         "source_id": source_id,
         "from_version": {
@@ -1300,6 +1321,18 @@ async def version_diff(
             "unchanged": unchanged,
         },
     }
+    if (
+        not privileged
+        and is_public_cache_eligible(request, auth)
+        and is_public_published_record(from_record)
+        and is_public_published_record(to_record)
+    ):
+        return build_public_json_response(
+            request,
+            payload,
+            cache_control=CACHE_CONTROL_PUBLIC_IMMUTABLE,
+        )
+    return payload
 
 
 @router.post("/submit")
@@ -1313,6 +1346,21 @@ async def submit(
 
     if not metadata:
         raise HTTPException(400, "POST data empty or not JSON")
+
+    # Pop optional dataset-level cover_photo before schema validation so it
+    # never enters versioned dataset_mdata or triggers version diffs.
+    raw_cover_photo = metadata.get("cover_photo") if isinstance(metadata, dict) else None
+    if isinstance(metadata, dict) and "cover_photo" in metadata:
+        metadata = {k: v for k, v in metadata.items() if k != "cover_photo"}
+
+    cover_spec = None
+    if raw_cover_photo is not None:
+        from v2.covers import CoverError, validate_submit_cover_payload
+
+        try:
+            cover_spec = validate_submit_cover_payload(raw_cover_photo)
+        except CoverError as exc:
+            raise HTTPException(exc.status_code, str(exc))
 
     try:
         serialized = json.dumps(metadata, allow_nan=False)
@@ -1577,6 +1625,28 @@ async def submit(
         except Exception:
             logger.warning("Failed to flip latest on prior version %s", latest_ver, exc_info=True)
 
+    # Pre-validate staged cover upload before persisting the submission so a
+    # corrupt/missing upload_id fails cleanly without creating an orphan row.
+    pre_normalized_cover = None
+    if cover_spec and cover_spec.get("upload_id"):
+        from v2.covers import (
+            MAX_UPLOAD_BYTES,
+            CoverError,
+            get_cover_storage,
+            normalize_cover_image,
+        )
+
+        try:
+            cov_storage = get_cover_storage()
+            raw_cover_bytes = cov_storage.read_staging_upload(
+                auth.user_id, cover_spec["upload_id"], max_bytes=MAX_UPLOAD_BYTES
+            )
+            pre_normalized_cover = normalize_cover_image(
+                raw_cover_bytes, allow_tiff=False, max_bytes=MAX_UPLOAD_BYTES
+            )
+        except CoverError as exc:
+            raise HTTPException(exc.status_code, str(exc))
+
     try:
         store.put_submission(record)
     except Exception as exc:
@@ -1663,25 +1733,149 @@ async def submit(
                 "was available. Run 'mdf login' to authenticate with transfer scope."
             )
 
+    # Finalize optional dataset-level cover photo (never versioned).
+    if cover_spec:
+        from v2.async_jobs import enqueue_ingest_cover_job
+        from v2.covers import (
+            CoverError,
+            _store_normalized_cover,
+            build_cover_photo_view,
+            get_cover_storage,
+            ingest_dataset_cover,
+            mark_failed_dataset_cover,
+            mark_pending_dataset_cover,
+        )
+
+        cov_storage = get_cover_storage()
+        if pre_normalized_cover is not None and cover_spec.get("upload_id"):
+            cov_record = _store_normalized_cover(
+                store,
+                source_id,
+                auth.user_id,
+                pre_normalized_cover,
+                source_kind="dataset" if cover_spec.get("source_path") else "upload",
+                source_path=cover_spec.get("source_path"),
+                alt=cover_spec.get("alt"),
+                caption=cover_spec.get("caption"),
+                storage=cov_storage,
+            )
+            cov_storage.delete_key(
+                cov_storage.staging_key(auth.user_id, cover_spec["upload_id"])
+            )
+            response["cover_photo"] = build_cover_photo_view(
+                cov_record, source_id, is_owner_or_curator=True, storage=cov_storage
+            )
+        elif cover_spec.get("dataset_path"):
+            ds_path = cover_spec["dataset_path"]
+            if transfer_sources:
+                cov_record = mark_pending_dataset_cover(
+                    store,
+                    source_id,
+                    auth.user_id,
+                    ds_path,
+                    alt=cover_spec.get("alt"),
+                    caption=cover_spec.get("caption"),
+                )
+                try:
+                    enqueue_ingest_cover_job(
+                        source_id,
+                        ds_path,
+                        auth.user_id,
+                        alt=cover_spec.get("alt"),
+                        caption=cover_spec.get("caption"),
+                        delay_seconds=30,
+                    )
+                except Exception:
+                    logger.debug(
+                        "Cover photo async ingest dispatch failed for %s",
+                        source_id,
+                        exc_info=True,
+                    )
+                response["cover_photo"] = build_cover_photo_view(
+                    cov_record, source_id, is_owner_or_curator=True, storage=cov_storage
+                )
+            else:
+                try:
+                    cov_record = ingest_dataset_cover(
+                        store,
+                        record,
+                        auth.user_id,
+                        ds_path,
+                        alt=cover_spec.get("alt"),
+                        caption=cover_spec.get("caption"),
+                        storage=cov_storage,
+                    )
+                    response["cover_photo"] = build_cover_photo_view(
+                        cov_record, source_id, is_owner_or_curator=True, storage=cov_storage
+                    )
+                except CoverError as exc:
+                    if exc.status_code in (502, 503, 504):
+                        cov_record = mark_pending_dataset_cover(
+                            store,
+                            source_id,
+                            auth.user_id,
+                            ds_path,
+                            alt=cover_spec.get("alt"),
+                            caption=cover_spec.get("caption"),
+                        )
+                        try:
+                            enqueue_ingest_cover_job(
+                                source_id,
+                                ds_path,
+                                auth.user_id,
+                                alt=cover_spec.get("alt"),
+                                caption=cover_spec.get("caption"),
+                                delay_seconds=10,
+                            )
+                        except Exception:
+                            logger.debug(
+                                "Cover photo async ingest fallback failed for %s",
+                                source_id,
+                                exc_info=True,
+                            )
+                    else:
+                        mark_pending_dataset_cover(
+                            store,
+                            source_id,
+                            auth.user_id,
+                            ds_path,
+                            alt=cover_spec.get("alt"),
+                            caption=cover_spec.get("caption"),
+                        )
+                        mark_failed_dataset_cover(store, source_id, str(exc))
+                        cov_record = store.get_cover(source_id)
+                    response["cover_photo"] = build_cover_photo_view(
+                        cov_record, source_id, is_owner_or_curator=True, storage=cov_storage
+                    )
+
     return response
 
 
 def _versions_for_public_id(
-    store: SubmissionStore, source_id: str
+    store: SubmissionStore,
+    source_id: str,
+    *,
+    public_only: bool = False,
 ) -> Tuple[str, List[Dict[str, Any]]]:
     """Resolve a versioned legacy ID to its canonical dataset."""
-    versions = store.list_versions(source_id)
+    fetch = (
+        store.list_public_versions
+        if public_only and hasattr(store, "list_public_versions")
+        else store.list_versions
+    )
+    versions = fetch(source_id)
     if versions:
         return source_id, versions
     legacy = store.get_by_legacy_source_id(source_id)
     if legacy:
         canonical = legacy["source_id"]
-        return canonical, store.list_versions(canonical)
+        return canonical, fetch(canonical)
     return source_id, []
 
 
 @router.get("/versions/{source_id}")
 async def list_versions(
+    request: Request,
     source_id: str,
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
@@ -1689,7 +1883,9 @@ async def list_versions(
     store: SubmissionStore = Depends(get_submission_store),
 ):
     _validate_source_id_path(source_id)
-    canonical_source_id, versions = _versions_for_public_id(store, source_id)
+    canonical_source_id, versions = _versions_for_public_id(
+        store, source_id, public_only=is_public_cache_eligible(request, auth)
+    )
     if not versions:
         raise HTTPException(404, "Dataset not found")
 
@@ -1761,18 +1957,32 @@ async def list_versions(
     }
     if canonical_source_id != source_id:
         response["redirected_from"] = source_id
+    if (
+        not is_privileged
+        and is_public_cache_eligible(request, auth)
+        and versions
+        and all(is_public_published_record(v) for v in versions)
+    ):
+        return build_public_json_response(
+            request,
+            response,
+            cache_control=CACHE_CONTROL_PUBLIC_DEFAULT,
+        )
     return response
 
 
 @router.get("/stats/{source_id}")
 async def dataset_stats(
+    request: Request,
     source_id: str,
     auth: Optional[AuthContext] = Depends(get_optional_auth),
     store: SubmissionStore = Depends(get_submission_store),
 ):
     """Public access/download stats for a published dataset."""
     _validate_source_id_path(source_id)
-    canonical_source_id, versions = _versions_for_public_id(store, source_id)
+    canonical_source_id, versions = _versions_for_public_id(
+        store, source_id, public_only=is_public_cache_eligible(request, auth)
+    )
     all_published = [v for v in versions if v.get("status") == "published"]
     if not all_published:
         raise HTTPException(404, "No published dataset found")
@@ -1812,6 +2022,16 @@ async def dataset_stats(
     }
     if canonical_source_id != source_id:
         response["redirected_from"] = source_id
+    if (
+        is_public_cache_eligible(request, auth)
+        and is_public_published_record(newest_pub)
+        and all(is_public_published_record(v) for v in published)
+    ):
+        return build_public_json_response(
+            request,
+            response,
+            cache_control=CACHE_CONTROL_PUBLIC_DEFAULT,
+        )
     return response
 
 

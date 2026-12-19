@@ -2,8 +2,16 @@ import logging
 import os
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from v2.app.deps import guard_source_id_path
+from v2.app.middleware import (
+    CACHE_CONTROL_PUBLIC_DEFAULT,
+    CACHE_CONTROL_PUBLIC_SEARCH,
+    build_public_json_response,
+    has_auth_headers,
+    is_public_cache_eligible,
+    is_public_published_record,
+)
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
@@ -132,6 +140,7 @@ def _parse_filters(
 
 @router.get("/search")
 async def search_endpoint(
+    request: Request,
     q: Optional[str] = Query(None),
     query: Optional[str] = Query(None),
     type: Optional[str] = Query("all"),
@@ -159,7 +168,13 @@ async def search_endpoint(
 
     search_type = type or "all"
     include_datasets = search_type in ("all", "datasets", "dataset")
-    include_streams = search_type in ("all", "streams", "stream")
+    # Streams are strictly owner/curator-only; never scan the streams table for
+    # anonymous callers (zero matches possible).
+    include_streams = (
+        bool(auth)
+        and has_auth_headers(request)
+        and search_type in ("all", "streams", "stream")
+    )
 
     try:
         limit_val = int(limit) if limit else 20
@@ -188,6 +203,16 @@ async def search_endpoint(
         auth=auth,
     )
 
+    has_stream_items = any(
+        isinstance(item, dict) and item.get("type") == "stream"
+        for item in (results.get("results") or [])
+    )
+    if not has_stream_items and is_public_cache_eligible(request, auth):
+        return build_public_json_response(
+            request,
+            results,
+            cache_control=CACHE_CONTROL_PUBLIC_SEARCH,
+        )
     return results
 
 
@@ -237,6 +262,7 @@ async def embed_query_endpoint(
 
 @router.get("/datasets/{source_id}/related")
 async def related_datasets_endpoint(
+    request: Request,
     source_id: str,
     by: str = Query(
         "author",
@@ -260,7 +286,12 @@ async def related_datasets_endpoint(
     indexes have to be keyed by principal first; do not add an auth dependency
     here and assume it filters anything.
     """
-    record, canonical = _resolve_published(store, source_id, None)
+    record, canonical = _resolve_published(
+        store,
+        source_id,
+        None,
+        public_only=is_public_cache_eligible(request, None),
+    )
     if not record:
         raise HTTPException(404, "Dataset not found")
 
@@ -274,4 +305,10 @@ async def related_datasets_endpoint(
     result["canonical_source_id"] = canonical
     if canonical != source_id:
         result["redirected_from"] = source_id
+    if is_public_cache_eligible(request, None) and is_public_published_record(record):
+        return build_public_json_response(
+            request,
+            result,
+            cache_control=CACHE_CONTROL_PUBLIC_DEFAULT,
+        )
     return result

@@ -1,8 +1,8 @@
 import logging
 import re
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from v2.app.auth import (
     _caller_identity_ids,
@@ -12,8 +12,22 @@ from v2.app.auth import (
     is_submission_owner_or_curator,
 )
 from v2.app.deps import get_submission_store, guard_source_id_path
+from v2.app.middleware import (
+    CACHE_CONTROL_PUBLIC_DEFAULT,
+    CACHE_CONTROL_PUBLIC_IMMUTABLE,
+    build_public_json_response,
+    is_public_cache_eligible,
+    is_public_published_record,
+)
 from v2.app.models import AuthContext
-from v2.citation import generate_apa, generate_bibtex, generate_datacite_xml, generate_ris
+from v2.citation import (
+    generate_all_citations,
+    generate_apa,
+    generate_bibtex,
+    generate_datacite_xml,
+    generate_ris,
+)
+from v2.covers import build_cover_photo_view
 from v2.dataset_card import build_agent_card, build_dataset_card
 from v2.store import SubmissionStore
 from v2.submission_utils import latest_version, validate_source_id_lenient
@@ -31,6 +45,8 @@ def _resolve_published(
     source_id: str,
     version: Optional[str],
     auth: Optional[AuthContext] = None,
+    *,
+    public_only: bool = False,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Resolve a record the caller may view, falling back to a pre-migration id.
 
@@ -43,7 +59,23 @@ def _resolve_published(
     citation and detail page must 404 for everyone else rather than serve the
     metadata that Globus Search deliberately withholds.
     """
-    record = store.get(source_id, version=version)
+    # Fast anonymous path: when version is unpinned and the caller is anonymous
+    # (``public_only=True``), fetch the newest published version directly via
+    # the bounded ``public_versions`` cache so a newer pending_curation row
+    # never triggers a double DynamoDB query (get + list_versions).
+    if version is None and public_only and hasattr(store, "get_latest_published"):
+        latest_pub = store.get_latest_published(source_id, public_only=True)
+        if latest_pub is not None:
+            if can_view_dataset(auth, latest_pub):
+                return latest_pub, latest_pub.get("source_id", source_id)
+            # D3 fail-closed: never fall back past a newer published restricted
+            # version to a legacy row or older version.
+            return None, None
+        # No published row under ``source_id`` — check legacy v1 alias below.
+        record = None
+    else:
+        record = store.get(source_id, version=version)
+
     # Without an explicit version, the dataset page is its newest PUBLISHED
     # version for everyone, owners included; an owner's pending or rejected
     # version is served only when asked for by ?version= (the /my-datasets
@@ -88,27 +120,23 @@ def _resolve_published(
             if newest_canonical is not None and not can_view_dataset(auth, newest_canonical):
                 return None, None
         # A v1 id names one specific migrated version; serve it when it is
-        # published and visible, otherwise resolve the canonical dataset.
+        # published and visible, otherwise resolve the canonical dataset using
+        # the already-fetched canonical_versions (avoiding redundant DB calls).
         if can_view_dataset(auth, legacy) and legacy.get("status") == "published":
             return legacy, canonical
-        return _resolve_published(store, canonical, None, auth)
+        fallback = _newest_visible_from_list(canonical_versions, auth)
+        if fallback is not None:
+            return fallback, fallback.get("source_id", canonical)
+        return None, None
 
     return None, None
 
 
-def _newest_visible(
-    store: SubmissionStore,
-    source_id: str,
+def _newest_visible_from_list(
+    versions: List[Dict[str, Any]],
     auth: Optional[AuthContext],
 ) -> Optional[Dict[str, Any]]:
-    """The newest version of a dataset that the caller is allowed to view.
-
-    Only falls back past unpublished in-flight versions (e.g. pending_curation
-    or approved). Never falls back past a newer *published* version that the
-    caller is unauthorized to view — restricting a published dataset must hide
-    it rather than silently serving an older public version.
-    """
-    versions = store.list_versions(source_id)
+    """Select the newest viewable version from an already-fetched version list."""
     if not versions:
         return None
 
@@ -133,6 +161,21 @@ def _newest_visible(
     return None
 
 
+def _newest_visible(
+    store: SubmissionStore,
+    source_id: str,
+    auth: Optional[AuthContext],
+) -> Optional[Dict[str, Any]]:
+    """The newest version of a dataset that the caller is allowed to view.
+
+    Only falls back past unpublished in-flight versions (e.g. pending_curation
+    or approved). Never falls back past a newer *published* version that the
+    caller is unauthorized to view — restricting a published dataset must hide
+    it rather than silently serving an older public version.
+    """
+    return _newest_visible_from_list(store.list_versions(source_id), auth)
+
+
 def _attach_owner_fields(
     card: Dict[str, Any], auth: Optional[AuthContext], record: Dict[str, Any]
 ) -> None:
@@ -141,6 +184,36 @@ def _attach_owner_fields(
         return
     if is_submission_owner_or_curator(auth, record):
         card["rejection_reason"] = record["rejection_reason"]
+
+
+def _attach_cover_photo(
+    card: Dict[str, Any],
+    store: SubmissionStore,
+    auth: Optional[AuthContext],
+    record: Dict[str, Any],
+    fmt: str,
+) -> None:
+    """Attach the dataset-level cover photo (with freshly signed URLs) to a card."""
+    source_id = record.get("source_id")
+    if not source_id:
+        return
+    try:
+        cover = store.get_cover(source_id)
+    except Exception:
+        logger.debug("Failed to load cover photo for %s", source_id, exc_info=True)
+        return
+    view = build_cover_photo_view(
+        cover,
+        source_id,
+        is_owner_or_curator=is_submission_owner_or_curator(auth, record),
+    )
+    if not view:
+        return
+    if fmt == "agent":
+        if view.get("status") == "ready" and view.get("stable_url"):
+            card["cover_photo_url"] = view["stable_url"]
+    else:
+        card["cover_photo"] = view
 
 
 def _build_permissions(auth: Optional[AuthContext], record: Dict[str, Any]) -> Dict[str, bool]:
@@ -162,6 +235,7 @@ def _build_permissions(auth: Optional[AuthContext], record: Dict[str, Any]) -> D
 
 @router.get("/card/{source_id}")
 async def get_card(
+    request: Request,
     source_id: str,
     version: Optional[str] = Query(None),
     track: bool = Query(True),
@@ -179,13 +253,43 @@ async def get_card(
     if fmt not in ("full", "agent"):
         raise HTTPException(400, "format must be 'full' or 'agent'")
 
-    record, canonical = _resolve_published(store, source_id, version, auth)
+    record, canonical = _resolve_published(
+        store,
+        source_id,
+        version,
+        auth,
+        public_only=is_public_cache_eligible(request, auth),
+    )
     if not record:
         raise HTTPException(404, "Dataset not found")
 
     # Same record, same visibility gate (_resolve_published above) — only the
     # projection differs, so ?format=agent needs no auth change.
     card = build_agent_card(record) if fmt == "agent" else build_dataset_card(record)
+    _attach_owner_fields(card, auth, record)
+    _attach_cover_photo(card, store, auth, record, fmt)
+    permissions = _build_permissions(auth, record)
+    resp = {"success": True, "card": card, "permissions": permissions}
+    if fmt == "agent":
+        resp["format"] = "agent"
+    if canonical and canonical != source_id:
+        resp["canonical_source_id"] = canonical
+        resp["redirected_from"] = source_id
+
+    if is_public_cache_eligible(request, auth, permissions=permissions) and is_public_published_record(record):
+        has_mutable_cover = bool(card.get("cover_photo"))
+        cc = (
+            CACHE_CONTROL_PUBLIC_IMMUTABLE
+            if (version is not None and not has_mutable_cover)
+            else CACHE_CONTROL_PUBLIC_DEFAULT
+        )
+        http_resp = build_public_json_response(request, resp, cache_control=cc)
+        if track and http_resp.status_code == 200:
+            try:
+                store.increment_counter(record["source_id"], record["version"], "view_count")
+            except Exception:
+                logger.debug("Failed to increment view_count for %s", record.get("source_id"), exc_info=True)
+        return http_resp
 
     # Fire-and-forget view count increment (use the canonical id in case the
     # request came in on a legacy id).
@@ -194,19 +298,12 @@ async def get_card(
             store.increment_counter(record["source_id"], record["version"], "view_count")
         except Exception:
             logger.debug("Failed to increment view_count for %s", record.get("source_id"), exc_info=True)
-
-    _attach_owner_fields(card, auth, record)
-    resp = {"success": True, "card": card, "permissions": _build_permissions(auth, record)}
-    if fmt == "agent":
-        resp["format"] = "agent"
-    if canonical and canonical != source_id:
-        resp["canonical_source_id"] = canonical
-        resp["redirected_from"] = source_id
     return resp
 
 
 @router.get("/citation/{source_id}")
 async def get_citation(
+    request: Request,
     source_id: str,
     version: Optional[str] = Query(None),
     format: Optional[str] = Query("all"),
@@ -215,7 +312,13 @@ async def get_citation(
 ):
     if version and version.lower() == "latest":
         version = None
-    record, canonical = _resolve_published(store, source_id, version, auth)
+    record, canonical = _resolve_published(
+        store,
+        source_id,
+        version,
+        auth,
+        public_only=is_public_cache_eligible(request, auth),
+    )
     if not record:
         raise HTTPException(404, "Dataset not found")
 
@@ -247,11 +350,11 @@ async def get_citation(
         result["datacite"] = generate_datacite_xml(record)
         result["content_type"] = "application/xml"
     else:  # all
-        result["bibtex"] = generate_bibtex(record)
-        result["ris"] = generate_ris(record)
-        result["apa"] = generate_apa(record)
-        result["datacite"] = generate_datacite_xml(record)
+        result.update(generate_all_citations(record))
 
+    if is_public_cache_eligible(request, auth) and is_public_published_record(record):
+        cc = CACHE_CONTROL_PUBLIC_IMMUTABLE if version is not None else CACHE_CONTROL_PUBLIC_DEFAULT
+        return build_public_json_response(request, result, cache_control=cc)
     return result
 
 
@@ -271,6 +374,7 @@ def _parse_detail_slug(slug: str) -> Tuple[str, Optional[str]]:
 
 @router.get("/detail/{slug}")
 async def get_card_by_slug(
+    request: Request,
     slug: str,
     version: Optional[str] = Query(None),
     track: bool = Query(True),
@@ -303,29 +407,51 @@ async def get_card_by_slug(
     if version and version.lower() == "latest":
         version = None
 
-    record, canonical = _resolve_published(store, source_id, version, auth)
+    record, canonical = _resolve_published(
+        store,
+        source_id,
+        version,
+        auth,
+        public_only=is_public_cache_eligible(request, auth),
+    )
     if not record:
         raise HTTPException(404, "Dataset not found")
 
     card = build_agent_card(record) if fmt == "agent" else build_dataset_card(record)
-
-    if track:
-        try:
-            store.increment_counter(record["source_id"], record["version"], "view_count")
-        except Exception:
-            logger.debug("Failed to increment view_count for %s", record.get("source_id"), exc_info=True)
-
     _attach_owner_fields(card, auth, record)
+    _attach_cover_photo(card, store, auth, record, fmt)
+    permissions = _build_permissions(auth, record)
     resp = {
         "success": True,
         "source_id": canonical or source_id,
         "version": record.get("version"),
         "card": card,
-        "permissions": _build_permissions(auth, record),
+        "permissions": permissions,
     }
     if fmt == "agent":
         resp["format"] = "agent"
     if canonical and canonical != source_id:
         resp["canonical_source_id"] = canonical
         resp["redirected_from"] = source_id
+
+    if is_public_cache_eligible(request, auth, permissions=permissions) and is_public_published_record(record):
+        has_mutable_cover = bool(card.get("cover_photo"))
+        cc = (
+            CACHE_CONTROL_PUBLIC_IMMUTABLE
+            if (version is not None and not has_mutable_cover)
+            else CACHE_CONTROL_PUBLIC_DEFAULT
+        )
+        http_resp = build_public_json_response(request, resp, cache_control=cc)
+        if track and http_resp.status_code == 200:
+            try:
+                store.increment_counter(record["source_id"], record["version"], "view_count")
+            except Exception:
+                logger.debug("Failed to increment view_count for %s", record.get("source_id"), exc_info=True)
+        return http_resp
+
+    if track:
+        try:
+            store.increment_counter(record["source_id"], record["version"], "view_count")
+        except Exception:
+            logger.debug("Failed to increment view_count for %s", record.get("source_id"), exc_info=True)
     return resp

@@ -14,6 +14,12 @@ from typing import Any, Dict, List, Optional
 from xml.etree import ElementTree as ET
 
 from v2.metadata import DatasetMetadata, Author, parse_metadata
+from v2.read_cache import (
+    get_cached_artifact,
+    is_public_published_record,
+    record_fingerprint,
+    set_cached_artifact,
+)
 from v2.store import get_store
 
 
@@ -120,9 +126,31 @@ def _record_doi(record: Dict[str, Any]) -> Optional[str]:
     return record.get("doi") or record.get("dataset_doi") or mdata.get("doi")
 
 
-def generate_bibtex(record: Dict[str, Any]) -> str:
+def _citation_cache_lookup(
+    record: Dict[str, Any], variant: str
+) -> tuple:
+    if not is_public_published_record(record):
+        return False, "", None
+    fp = record_fingerprint(record)
+    cached = get_cached_artifact(
+        "citation",
+        str(record.get("source_id") or ""),
+        str(record.get("version") or ""),
+        fp,
+        variant=variant,
+    )
+    return True, fp, cached
+
+
+def generate_bibtex(
+    record: Dict[str, Any], *, _meta: Optional[DatasetMetadata] = None
+) -> str:
     """Generate BibTeX citation."""
-    meta = parse_metadata(record)
+    cacheable, fp, cached = _citation_cache_lookup(record, "bibtex")
+    if cached is not None:
+        return cached
+
+    meta = _meta if _meta is not None else parse_metadata(record)
 
     year = str(meta.publication_year or datetime.now().year)
     source_id = record.get("source_id", "unknown")
@@ -148,12 +176,21 @@ def generate_bibtex(record: Dict[str, Any]) -> str:
     lines.append(f"  note = {{MDF Source ID: {source_id}}},")
     lines.append("}")
 
-    return "\n".join(lines)
+    rendered = "\n".join(lines)
+    if cacheable:
+        set_cached_artifact("citation", record, fp, rendered, variant="bibtex")
+    return rendered
 
 
-def generate_ris(record: Dict[str, Any]) -> str:
+def generate_ris(
+    record: Dict[str, Any], *, _meta: Optional[DatasetMetadata] = None
+) -> str:
     """Generate RIS citation (for EndNote, Zotero, Mendeley)."""
-    meta = parse_metadata(record)
+    cacheable, fp, cached = _citation_cache_lookup(record, "ris")
+    if cached is not None:
+        return cached
+
+    meta = _meta if _meta is not None else parse_metadata(record)
 
     year = str(meta.publication_year or datetime.now().year)
     source_id = record.get("source_id", "unknown")
@@ -185,12 +222,21 @@ def generate_ris(record: Dict[str, Any]) -> str:
     lines.append(f"N1  - MDF Source ID: {source_id}")
     lines.append("ER  - ")
 
-    return "\n".join(lines)
+    rendered = "\n".join(lines)
+    if cacheable:
+        set_cached_artifact("citation", record, fp, rendered, variant="ris")
+    return rendered
 
 
-def generate_apa(record: Dict[str, Any]) -> str:
+def generate_apa(
+    record: Dict[str, Any], *, _meta: Optional[DatasetMetadata] = None
+) -> str:
     """Generate APA style citation (plain text)."""
-    meta = parse_metadata(record)
+    cacheable, fp, cached = _citation_cache_lookup(record, "apa")
+    if cached is not None:
+        return cached
+
+    meta = _meta if _meta is not None else parse_metadata(record)
 
     year = str(meta.publication_year or datetime.now().year)
     version = record.get("version", "1.0")
@@ -203,12 +249,20 @@ def generate_apa(record: Dict[str, Any]) -> str:
     if doi:
         citation += f" https://doi.org/{doi}"
 
+    if cacheable:
+        set_cached_artifact("citation", record, fp, citation, variant="apa")
     return citation
 
 
-def generate_datacite_xml(record: Dict[str, Any]) -> str:
+def generate_datacite_xml(
+    record: Dict[str, Any], *, _meta: Optional[DatasetMetadata] = None
+) -> str:
     """Generate DataCite XML for DOI registration."""
-    meta = parse_metadata(record)
+    cacheable, fp, cached = _citation_cache_lookup(record, "datacite")
+    if cached is not None:
+        return cached
+
+    meta = _meta if _meta is not None else parse_metadata(record)
     doi = _record_doi(record)
 
     root = ET.Element("resource")
@@ -279,4 +333,25 @@ def generate_datacite_xml(record: Dict[str, Any]) -> str:
     version_elem.text = str(record.get("version", "1.0"))
 
     ET.indent(root)
-    return ET.tostring(root, encoding="unicode", xml_declaration=True)
+    rendered = ET.tostring(root, encoding="unicode", xml_declaration=True)
+    if cacheable:
+        set_cached_artifact("citation", record, fp, rendered, variant="datacite")
+    return rendered
+
+
+def generate_all_citations(record: Dict[str, Any]) -> Dict[str, str]:
+    """Generate all four citation formats with a single metadata parse (cached for public records)."""
+    cacheable, fp, cached = _citation_cache_lookup(record, "all")
+    if cached is not None:
+        return cached
+
+    meta = parse_metadata(record)
+    bundle = {
+        "bibtex": generate_bibtex(record, _meta=meta),
+        "ris": generate_ris(record, _meta=meta),
+        "apa": generate_apa(record, _meta=meta),
+        "datacite": generate_datacite_xml(record, _meta=meta),
+    }
+    if cacheable:
+        set_cached_artifact("citation", record, fp, bundle, variant="all")
+    return bundle

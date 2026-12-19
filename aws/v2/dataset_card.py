@@ -11,6 +11,12 @@ from typing import Any, Dict, List, Optional
 
 from v2.link_health import public_link_health
 from v2.metadata import license_display, parse_metadata
+from v2.read_cache import (
+    get_cached_artifact,
+    is_public_published_record,
+    record_fingerprint,
+    set_cached_artifact,
+)
 from v2.store import get_store
 from v2.submission_utils import record_previous_version, record_root_version
 
@@ -50,8 +56,22 @@ def build_dataset_card(record: Dict[str, Any]) -> Dict[str, Any]:
     """Build a preview card from a submission record.
 
     Returns a compact summary suitable for display in search results,
-    dashboards, or quick previews.
+    dashboards, or quick previews. Public+published cards are cached by
+    content fingerprint in ``v2.read_cache`` (returning defensive copies).
     """
+    cacheable = is_public_published_record(record)
+    fingerprint = ""
+    if cacheable:
+        fingerprint = record_fingerprint(record)
+        cached = get_cached_artifact(
+            "card",
+            str(record.get("source_id") or ""),
+            str(record.get("version") or ""),
+            fingerprint,
+        )
+        if cached is not None:
+            return cached
+
     meta = parse_metadata(record)
 
     description = meta.description or ""
@@ -201,6 +221,8 @@ def build_dataset_card(record: Dict[str, Any]) -> Dict[str, Any]:
                     break
             card["profile_summary"] = ps
 
+    if cacheable:
+        set_cached_artifact("card", record, fingerprint, card)
     return card
 
 
@@ -316,6 +338,22 @@ def build_agent_card(record: Dict[str, Any]) -> Dict[str, Any]:
     has to branch on absence — except the optional ``ml`` and ``columns``
     blocks, which are omitted entirely when the dataset has neither.
     """
+    cacheable = is_public_published_record(record)
+    fingerprint = ""
+    variant = ""
+    if cacheable:
+        fingerprint = record_fingerprint(record)
+        variant = _portal_base()
+        cached = get_cached_artifact(
+            "agent_card",
+            str(record.get("source_id") or ""),
+            str(record.get("version") or ""),
+            fingerprint,
+            variant=variant,
+        )
+        if cached is not None:
+            return cached
+
     meta = parse_metadata(record)
     source_id = record.get("source_id")
     version = record.get("version")
@@ -374,7 +412,7 @@ def build_agent_card(record: Dict[str, Any]) -> Dict[str, Any]:
         "data_sources": list(meta.data_sources or []),
         "download_url": meta.download_url,
         "loading_recipe": _loading_recipe(record, meta),
-        "citation_apa": generate_apa(record),
+        "citation_apa": generate_apa(record, _meta=meta),
         "link_health": public_link_health(record),
         "urls": {
             # Absolute: the portal page a human should be sent to. The other
@@ -409,6 +447,8 @@ def build_agent_card(record: Dict[str, Any]) -> Dict[str, Any]:
     if columns:
         card["columns"] = columns
 
+    if cacheable:
+        set_cached_artifact("agent_card", record, fingerprint, card, variant=variant)
     return card
 
 

@@ -3,13 +3,33 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Hashable, List, Optional, Tuple
 
 from v2.config import AWS_REGION, DYNAMO_ENDPOINT_URL, DYNAMO_SUBMISSIONS_TABLE
+from v2.read_cache import (
+    bump_cached_counter,
+    discard_pending_views,
+    flush_pending_views,
+    get_cached_legacy,
+    get_cached_public_versions,
+    get_cached_submission,
+    get_cached_versions,
+    get_pending_views,
+    invalidate_search,
+    invalidate_source,
+    record_buffered_view,
+    set_cached_legacy,
+    set_cached_public_versions,
+    set_cached_submission,
+    set_cached_versions,
+    was_recently_mutated,
+)
 from v2.submission_utils import latest_version, normalize_acl, normalize_record_shape
 
 logger = logging.getLogger(__name__)
@@ -34,6 +54,8 @@ logger = logging.getLogger(__name__)
 # enumerates versions, so it is invisible to the rest of the system. Chosen to
 # be un-collidable with a real version string.
 PUBLISH_LOCK_VERSION = "__publish_lock__"
+COVER_PHOTO_VERSION = "__cover__"
+RESERVED_VERSIONS = frozenset({PUBLISH_LOCK_VERSION, COVER_PHOTO_VERSION})
 
 # TTL of a held lock. Must exceed the worker Lambda timeout (120s) so a running
 # worker never has its lock stolen, and must not exceed the queue visibility
@@ -69,12 +91,15 @@ class PublishLockUnavailable(RuntimeError):
 
 
 def _without_lock_items(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Drop publish-lock sentinel items from a table read.
+    """Drop internal sentinel items (publish lock, cover photo) from a table read.
 
-    The lock shares the submissions table, so every read that enumerates rows
-    for a dataset must skip it — otherwise it would masquerade as a version.
+    Sentinels share the submissions table, so every read that enumerates rows
+    for a dataset must skip them — otherwise they would masquerade as versions.
     """
-    return [i for i in items if i.get("version") != PUBLISH_LOCK_VERSION]
+    return [i for i in items if i.get("version") not in RESERVED_VERSIONS]
+
+
+_without_internal_items = _without_lock_items
 
 
 def _with_curation_queue(record: Dict[str, Any]) -> Dict[str, Any]:
@@ -136,19 +161,19 @@ def prepare_for_write(record: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def is_reserved_version(version: Any) -> bool:
-    """True for the internal sentinel that is never a real submission version."""
-    return version == PUBLISH_LOCK_VERSION
+    """True for an internal sentinel that is never a real submission version."""
+    return version in RESERVED_VERSIONS
 
 
 def _reject_reserved_version(version: Any) -> None:
-    """Guard writes against the lock sentinel.
+    """Guard writes against internal sentinels.
 
     ``version`` reaches the store from URL paths and request bodies, so a caller
-    could address the lock item directly (``/submissions/{id}/__publish_lock__``)
-    and overwrite or delete a held lock. Reads of it return None; writes raise.
+    could address a sentinel item directly (e.g. ``__publish_lock__``, ``__cover__``)
+    and overwrite or delete internal state. Reads of it return None; writes raise.
     """
     if is_reserved_version(version):
-        raise ValueError(f"{PUBLISH_LOCK_VERSION!r} is a reserved internal version")
+        raise ValueError(f"{version!r} is a reserved internal version")
 
 
 def _is_conditional_check_failure(exc: Exception) -> bool:
@@ -223,6 +248,26 @@ def publish_lock(
 
 
 class SubmissionStore:
+    def _cache_scope(self) -> Hashable:
+        return (type(self).__name__, id(self))
+
+    def _overlay_pending_views(
+        self, item: Optional[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        """Add unflushed in-memory view_count delta onto a returned record copy."""
+        if item is None:
+            return None
+        source_id = item.get("source_id")
+        version = item.get("version")
+        if not source_id or not version:
+            return item
+        pending = get_pending_views(self._cache_scope(), str(source_id), str(version))
+        if pending <= 0:
+            return item
+        copy = dict(item)
+        copy["view_count"] = int(copy.get("view_count") or 0) + pending
+        return copy
+
     def get(self, source_id: str, version: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Get a submission, optionally by version. If no version, gets latest."""
         if version:
@@ -238,6 +283,32 @@ class SubmissionStore:
             if item.get("version") == latest:
                 return item
         return None
+
+    def get_latest_published(
+        self, source_id: str, *, public_only: bool = False
+    ) -> Optional[Dict[str, Any]]:
+        """Return the newest published version of ``source_id`` in one read."""
+        versions = (
+            self.list_public_versions(source_id)
+            if public_only
+            else self.list_versions(source_id)
+        )
+        published = [v for v in versions if v.get("status") == "published"]
+        if not published:
+            return None
+        target = latest_version(published)
+        for item in published:
+            if item.get("version") == target:
+                return item
+        return published[-1]
+
+    def list_public_versions(self, source_id: str) -> List[Dict[str, Any]]:
+        """Return strictly public+published versions for anonymous callers.
+
+        Uses the bounded ``public_versions`` cache when safe (zero restricted
+        versions on ``source_id`` and all unpublished rows stripped).
+        """
+        return self.list_versions(source_id)
 
     def get_submission(self, source_id: str, version: str) -> Optional[Dict[str, Any]]:
         raise NotImplementedError
@@ -329,6 +400,13 @@ class SubmissionStore:
         """List small fields needed by the embedding and link-health dispatchers."""
         raise NotImplementedError
 
+    def list_public_search_candidates(self, limit: int = 100000) -> List[Dict[str, Any]]:
+        """List published submission summaries without heavy embedding/profile blobs.
+
+        Used by ``build_author_index`` and the DynamoDB fallback search path.
+        """
+        return self.list_all(limit=limit)
+
     def update_embedding(
         self,
         source_id: str,
@@ -358,11 +436,29 @@ class SubmissionStore:
 
     _ALLOWED_COUNTERS = {"view_count", "download_count"}
 
-    def increment_counter(self, source_id: str, version: str, counter: str) -> None:
+    def _apply_counter_delta(
+        self, source_id: str, version: str, counter: str, delta: int
+    ) -> None:
+        """Atomically add ``delta`` to ``counter`` in the backing store."""
+        if counter not in self._ALLOWED_COUNTERS:
+            raise ValueError(f"Invalid counter name: {counter}")
+        raise NotImplementedError
+
+    def increment_counter(
+        self, source_id: str, version: str, counter: str, delta: int = 1
+    ) -> None:
         """Atomically increment a counter (view_count, download_count)."""
         if counter not in self._ALLOWED_COUNTERS:
             raise ValueError(f"Invalid counter name: {counter}")
         raise NotImplementedError
+
+    def flush_pending_views(
+        self,
+        source_id: Optional[str] = None,
+        version: Optional[str] = None,
+    ) -> Dict[str, int]:
+        """Deterministically flush any coalesced ``view_count`` increments for this store."""
+        return flush_pending_views(self, source_id=source_id, version=version)
 
     def acquire_publish_lock(
         self, source_id: str, owner: str, ttl_seconds: float = DEFAULT_PUBLISH_LOCK_TTL_SECONDS,
@@ -378,40 +474,96 @@ class SubmissionStore:
         """Release the lock if ``owner`` still holds it. True if released."""
         raise NotImplementedError
 
+    # -- dataset-level cover photo (non-versioned) --------------------------
+
+    def get_cover(self, source_id: str) -> Optional[Dict[str, Any]]:
+        """Return the dataset-level cover photo record for ``source_id``, or None."""
+        raise NotImplementedError
+
+    def get_covers(self, source_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+        """Batch-fetch cover photo records keyed by ``source_id``."""
+        raise NotImplementedError
+
+    def put_cover(self, source_id: str, cover: Dict[str, Any]) -> None:
+        """Create or replace the dataset-level cover photo record (no version bump)."""
+        raise NotImplementedError
+
+    def delete_cover(self, source_id: str) -> None:
+        """Delete the dataset-level cover photo record (no version bump)."""
+        raise NotImplementedError
+
 
 class DynamoSubmissionStore(SubmissionStore):
     def __init__(self):
         import boto3
         from boto3.dynamodb.conditions import Key
 
-        resource_kwargs = {"region_name": AWS_REGION}
-        if DYNAMO_ENDPOINT_URL:
-            resource_kwargs["endpoint_url"] = DYNAMO_ENDPOINT_URL
+        region = os.environ.get("AWS_REGION", AWS_REGION)
+        endpoint_url = os.environ.get("DYNAMO_ENDPOINT_URL", DYNAMO_ENDPOINT_URL)
+        table_name = os.environ.get("DYNAMO_SUBMISSIONS_TABLE", DYNAMO_SUBMISSIONS_TABLE)
+
+        resource_kwargs = {"region_name": region}
+        if endpoint_url:
+            resource_kwargs["endpoint_url"] = endpoint_url
+        self._region = region
+        self._endpoint_url = endpoint_url
+        self._table_name = table_name
+        self._resource_factory = boto3.resource
         self._resource = boto3.resource("dynamodb", **resource_kwargs)
-        self.table = self._resource.Table(DYNAMO_SUBMISSIONS_TABLE)
+        self.table = self._resource.Table(table_name)
         self._key = Key
 
-    def get_submission(self, source_id: str, version: str) -> Optional[Dict[str, Any]]:
-        # ConsistentRead on the base-table reads: a metadata edit reads its own
-        # write immediately (new version row -> card refetch), and the default
-        # eventually-consistent read can miss it for seconds, serving the OLD
-        # latest right after a successful save. Write volume is tiny (O(1000)
-        # edits/year), so the doubled read cost is irrelevant. GSI queries
-        # (user/org/status/legacy) cannot be consistent and stay as they are.
-        #
+    def _cache_scope(self) -> Hashable:
+        table_name = getattr(self, "_table_name", None) or getattr(
+            getattr(self, "table", None), "name", ""
+        )
+        factory = getattr(self, "_resource_factory", None)
+        identity = id(factory) if factory is not None else id(getattr(self, "table", self))
+        return (
+            "dynamo",
+            table_name,
+            getattr(self, "_endpoint_url", ""),
+            getattr(self, "_region", ""),
+            identity,
+        )
+
+    def get_submission(
+        self, source_id: str, version: str, *, consistent: Optional[bool] = None
+    ) -> Optional[Dict[str, Any]]:
         # The publish lock lives in this table under a reserved version; it is
         # not a submission, so a direct read of it returns nothing.
         if is_reserved_version(version):
             return None
+
+        scope = self._cache_scope()
+        if consistent is not True:
+            cached = get_cached_submission(scope, source_id, version)
+            if cached is not None:
+                return self._overlay_pending_views(cached)
+
+        # Adaptive ConsistentRead: strongly consistent right after a mutation
+        # (read-your-own-write safety after edits/approvals/ACL changes), and
+        # eventually consistent for steady-state public reads (half the RCU cost).
+        use_consistent = (
+            consistent if consistent is not None else was_recently_mutated(source_id)
+        )
         resp = self.table.get_item(
             Key={"source_id": source_id, "version": version},
-            ConsistentRead=True,
+            ConsistentRead=use_consistent,
         )
-        return resp.get("Item")
+        item = resp.get("Item")
+        if item is not None:
+            set_cached_submission(scope, source_id, version, item)
+        return self._overlay_pending_views(item)
 
     def get_by_legacy_source_id(self, legacy_source_id: str) -> Optional[Dict[str, Any]]:
         if not legacy_source_id:
             return None
+        scope = self._cache_scope()
+        cached = get_cached_legacy(scope, legacy_source_id)
+        if cached is not None:
+            return self._overlay_pending_views(cached)
+
         from v2.config import GSI_LEGACY_INDEX
 
         try:
@@ -433,29 +585,93 @@ class DynamoSubmissionStore(SubmissionStore):
             items = resp.get("Items", [])
         # legacy-source-id-index is projected ALL: the query result is already
         # the full record, so no BatchGetItem round-trip is needed.
-        return items[0] if items else None
+        item = items[0] if items else None
+        if item is not None:
+            set_cached_legacy(scope, legacy_source_id, item)
+        return self._overlay_pending_views(item)
 
-    def list_versions(self, source_id: str) -> List[Dict[str, Any]]:
-        # ConsistentRead: this resolves "latest" for the card — see get_submission.
-        resp = self.table.query(
-            KeyConditionExpression=self._key("source_id").eq(source_id),
-            ConsistentRead=True,
+    def list_versions(
+        self,
+        source_id: str,
+        *,
+        consistent: Optional[bool] = None,
+        public_only: bool = False,
+    ) -> List[Dict[str, Any]]:
+        scope = self._cache_scope()
+        if consistent is not True:
+            cached = (
+                get_cached_public_versions(scope, source_id)
+                if public_only
+                else get_cached_versions(scope, source_id)
+            )
+            if cached is not None:
+                return [self._overlay_pending_views(item) for item in cached]
+            # Avoid a redundant base-table query when source_id is already
+            # cached as a legacy alias pointing at a different canonical id.
+            legacy = get_cached_legacy(scope, source_id)
+            if legacy is not None and legacy.get("source_id") != source_id:
+                return []
+
+        use_consistent = (
+            consistent if consistent is not None else was_recently_mutated(source_id)
         )
-        return _without_lock_items(resp.get("Items", []))
+        items: List[Dict[str, Any]] = []
+        last_key = None
+        while True:
+            kwargs: Dict[str, Any] = {
+                "KeyConditionExpression": self._key("source_id").eq(source_id),
+                "ConsistentRead": use_consistent,
+            }
+            if last_key:
+                kwargs["ExclusiveStartKey"] = last_key
+            resp = self.table.query(**kwargs)
+            items.extend(_without_lock_items(resp.get("Items", [])))
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
+
+        if items:
+            if not set_cached_versions(scope, source_id, items):
+                set_cached_public_versions(scope, source_id, items)
+                if public_only:
+                    cached_pub = get_cached_public_versions(scope, source_id)
+                    if cached_pub is not None:
+                        return [self._overlay_pending_views(item) for item in cached_pub]
+        return [self._overlay_pending_views(item) for item in items]
+
+    def list_public_versions(self, source_id: str) -> List[Dict[str, Any]]:
+        return self.list_versions(source_id, public_only=True)
 
     def put_submission(self, record: Dict[str, Any]) -> None:
         _reject_reserved_version(record.get("version"))
+        prepared = prepare_for_write(record)
         self.table.put_item(
-            Item=prepare_for_write(record),
+            Item=prepared,
             ConditionExpression="attribute_not_exists(source_id) AND attribute_not_exists(version)",
         )
+        invalidate_source(
+            str(prepared.get("source_id") or ""),
+            legacy_source_id=prepared.get("legacy_source_id"),
+        )
+        invalidate_search()
 
     def upsert_submission(self, record: Dict[str, Any]) -> None:
         _reject_reserved_version(record.get("version"))
-        self.table.put_item(Item=prepare_for_write(record))
+        prepared = prepare_for_write(record)
+        sid = str(prepared.get("source_id") or "")
+        ver = str(prepared.get("version") or "")
+        scope = self._cache_scope()
+        has_view_count = "view_count" in prepared and prepared.get("view_count") is not None
+        if has_view_count and sid and ver:
+            # Record already carries the overlaid view_count from read-modify-write.
+            discard_pending_views(store_scope=scope, source_id=sid, version=ver)
+        self.table.put_item(Item=prepared)
+        invalidate_source(sid, legacy_source_id=prepared.get("legacy_source_id"))
+        invalidate_search()
 
     def update_status(self, source_id: str, version: str, status: str) -> None:
         _reject_reserved_version(version)
+        self.flush_pending_views(source_id=source_id, version=version)
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         expression = "SET #status = :status, updated_at = :updated_at"
         values = {":status": status, ":updated_at": now}
@@ -470,6 +686,8 @@ class DynamoSubmissionStore(SubmissionStore):
             ExpressionAttributeNames={"#status": "status"},
             ExpressionAttributeValues=values,
         )
+        invalidate_source(source_id)
+        invalidate_search()
 
     def update_submission_acl(
         self,
@@ -484,6 +702,7 @@ class DynamoSubmissionStore(SubmissionStore):
         normalized = normalize_acl(acl)
         if not normalized:
             raise ValueError("acl must be a non-empty list of principals")
+        self.flush_pending_views(source_id=source_id, version=version)
         if preserve_updated_at:
             expression = "SET acl = :acl"
             values: Dict[str, Any] = {":acl": normalized}
@@ -497,6 +716,8 @@ class DynamoSubmissionStore(SubmissionStore):
             ConditionExpression="attribute_exists(source_id) AND attribute_exists(version)",
             ExpressionAttributeValues=values,
         )
+        invalidate_source(source_id)
+        invalidate_search()
 
     #: BatchGetItem can decline keys under throttling. Retry, but bounded — an
     #: unbounded loop turns a throttled table into a hung Lambda.
@@ -716,6 +937,7 @@ class DynamoSubmissionStore(SubmissionStore):
             UpdateExpression="SET dataset_profile = :profile, updated_at = :updated_at",
             ExpressionAttributeValues={":profile": profile_json, ":updated_at": now},
         )
+        invalidate_source(source_id)
 
     def update_listing_profile(
         self,
@@ -747,6 +969,7 @@ class DynamoSubmissionStore(SubmissionStore):
                     f"{source_id} v{version}: missing, or already has a dataset_profile"
                 ) from exc
             raise
+        invalidate_source(source_id)
 
     def update_embedding(
         self,
@@ -773,6 +996,7 @@ class DynamoSubmissionStore(SubmissionStore):
                 ":updated_at": now,
             },
         )
+        invalidate_source(source_id)
 
     def update_link_health(
         self,
@@ -781,6 +1005,7 @@ class DynamoSubmissionStore(SubmissionStore):
         payload: Dict[str, Any],
     ) -> None:
         _reject_reserved_version(version)
+        self.flush_pending_views(source_id=source_id, version=version)
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         # Stored as a native Dynamo map so both backends hand callers a dict
         # (SQLite deserializes its JSON column in _row_to_dict). That only
@@ -799,6 +1024,7 @@ class DynamoSubmissionStore(SubmissionStore):
                 ":updated_at": now,
             },
         )
+        invalidate_source(source_id)
 
     def list_all(self, limit: int = 1000) -> List[Dict[str, Any]]:
         # Scan is expensive but acceptable for search
@@ -842,14 +1068,80 @@ class DynamoSubmissionStore(SubmissionStore):
                 break
         return items[:limit]
 
-    def increment_counter(self, source_id: str, version: str, counter: str) -> None:
+    def list_public_search_candidates(self, limit: int = 100000) -> List[Dict[str, Any]]:
+        """Projected scan of published rows, omitting 15KB embeddings & profiles."""
+        from boto3.dynamodb.conditions import Attr
+
+        fields = (
+            "source_id",
+            "version",
+            "status",
+            "acl",
+            "dataset_mdata",
+            "organization",
+            "doi",
+            "dataset_doi",
+            "created_at",
+            "published_at",
+            "updated_at",
+            "file_count",
+            "total_bytes",
+            "view_count",
+        )
+        names = {f"#f{i}": field for i, field in enumerate(fields)}
+        projection = ", ".join(f"#f{i}" for i in range(len(fields)))
+        items: List[Dict[str, Any]] = []
+        last_key = None
+        while len(items) < limit:
+            # DynamoDB Scan Limit bounds items *evaluated* before FilterExpression;
+            # always evaluate full 1000-item pages instead of shrinking Limit to
+            # (limit - len(items)) which degrades into tiny trailing pages.
+            kwargs: Dict[str, Any] = {
+                "Limit": 1000,
+                "FilterExpression": Attr("status").eq("published"),
+                "ProjectionExpression": projection,
+                "ExpressionAttributeNames": names,
+            }
+            if last_key:
+                kwargs["ExclusiveStartKey"] = last_key
+            resp = self.table.scan(**kwargs)
+            items.extend(_without_lock_items(resp.get("Items", [])))
+            last_key = resp.get("LastEvaluatedKey")
+            if not last_key:
+                break
+        return items[:limit]
+
+    def _apply_counter_delta(
+        self, source_id: str, version: str, counter: str, delta: int
+    ) -> None:
+        if counter not in self._ALLOWED_COUNTERS:
+            raise ValueError(f"Invalid counter name: {counter}")
         _reject_reserved_version(version)
+        delta_int = int(delta)
+        if delta_int <= 0:
+            return
         self.table.update_item(
             Key={"source_id": source_id, "version": version},
-            UpdateExpression="ADD #counter :one",
+            UpdateExpression="ADD #counter :delta",
             ExpressionAttributeNames={"#counter": counter},
-            ExpressionAttributeValues={":one": 1},
+            ExpressionAttributeValues={":delta": delta_int},
         )
+
+    def increment_counter(
+        self, source_id: str, version: str, counter: str, delta: int = 1
+    ) -> None:
+        if counter not in self._ALLOWED_COUNTERS:
+            raise ValueError(f"Invalid counter name: {counter}")
+        _reject_reserved_version(version)
+        delta_int = int(delta)
+        if delta_int <= 0:
+            return
+        scope = self._cache_scope()
+        if counter == "view_count":
+            record_buffered_view(self, scope, source_id, version, delta=delta_int)
+            return
+        self._apply_counter_delta(source_id, version, counter, delta_int)
+        bump_cached_counter(scope, source_id, version, counter, delta_int)
 
     # -- publish lock (B-16) ------------------------------------------------
     #
@@ -904,13 +1196,117 @@ class DynamoSubmissionStore(SubmissionStore):
                 return False
             raise
 
+    # -- dataset-level cover photo (non-versioned) --------------------------
+
+    @staticmethod
+    def _decode_cover_item(item: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not item:
+            return None
+        raw = item.get("cover_data")
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else None
+            except Exception:
+                return None
+        if isinstance(raw, dict):
+            return dict(raw)
+        return None
+
+    def get_cover(self, source_id: str) -> Optional[Dict[str, Any]]:
+        if not source_id:
+            return None
+        resp = self.table.get_item(
+            Key={"source_id": source_id, "version": COVER_PHOTO_VERSION},
+            ConsistentRead=was_recently_mutated(source_id),
+        )
+        return self._decode_cover_item(resp.get("Item"))
+
+    def get_covers(self, source_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+        unique_ids = list(dict.fromkeys(sid for sid in source_ids if sid))
+        if not unique_ids:
+            return {}
+        table_name = getattr(self, "_table_name", None) or self.table.name
+        result: Dict[str, Dict[str, Any]] = {}
+        for start in range(0, len(unique_ids), 100):
+            chunk = unique_ids[start:start + 100]
+            pending_keys = [
+                {"source_id": sid, "version": COVER_PHOTO_VERSION} for sid in chunk
+            ]
+            for _attempt in range(3):
+                if not pending_keys:
+                    break
+                resp = self._resource.batch_get_item(
+                    RequestItems={table_name: {"Keys": pending_keys}}
+                )
+                for item in resp.get("Responses", {}).get(table_name, []):
+                    sid = item.get("source_id")
+                    decoded = self._decode_cover_item(item)
+                    if sid and decoded is not None:
+                        result[str(sid)] = decoded
+                pending_keys = (
+                    resp.get("UnprocessedKeys", {}).get(table_name, {}).get("Keys", [])
+                )
+        return result
+
+    def put_cover(self, source_id: str, cover: Dict[str, Any]) -> None:
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        payload = dict(cover)
+        payload["source_id"] = source_id
+        payload.setdefault("updated_at", now)
+        # Keep GSI key attributes (user_id, organization, curation_queue,
+        # legacy_source_id, status) absent so cover sentinels never appear in
+        # any GSI or status-filtered scan.
+        self.table.put_item(
+            Item={
+                "source_id": source_id,
+                "version": COVER_PHOTO_VERSION,
+                "record_type": "cover_photo",
+                "cover_data": json.dumps(payload),
+                "cover_updated_at": payload["updated_at"],
+            }
+        )
+        invalidate_source(source_id)
+
+    def delete_cover(self, source_id: str) -> None:
+        self.table.delete_item(
+            Key={"source_id": source_id, "version": COVER_PHOTO_VERSION}
+        )
+        invalidate_source(source_id)
+
 
 class SqliteSubmissionStore(SubmissionStore):
     def __init__(self, path: Optional[str] = None):
         db_path = path or os.environ.get("SQLITE_PATH", "/tmp/mdf_connect_v2.db")
+        self._lock = threading.RLock()
+        self._db_path = ":memory:" if db_path == ":memory:" else os.path.abspath(db_path)
         self.conn = sqlite3.connect(db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self._init_schema()
+        self._known_changes = self.conn.total_changes
+        self._external_write_epoch = 0
+        try:
+            self._db_inode: Optional[int] = (
+                None if self._db_path == ":memory:" else os.stat(self._db_path).st_ino
+            )
+        except OSError:
+            self._db_inode = None
+
+    def _sync_changes(self) -> None:
+        self._known_changes = self.conn.total_changes
+
+    def _cache_scope(self) -> Hashable:
+        # Detect out-of-band raw SQL mutations directly on self.conn (e.g.,
+        # migration/sync scripts running UPDATE directly) so cached reads
+        # never return stale rows.
+        current_changes = self.conn.total_changes
+        if current_changes != getattr(self, "_known_changes", current_changes):
+            self._external_write_epoch = getattr(self, "_external_write_epoch", 0) + 1
+            self._known_changes = current_changes
+        epoch = getattr(self, "_external_write_epoch", 0)
+        if getattr(self, "_db_path", ":memory:") == ":memory:":
+            return ("sqlite", ":memory:", id(self.conn), epoch)
+        return ("sqlite", self._db_path, getattr(self, "_db_inode", None), epoch)
 
     def _init_schema(self) -> None:
         with self.conn:
@@ -979,6 +1375,15 @@ class SqliteSubmissionStore(SubmissionStore):
                     owner TEXT NOT NULL,
                     acquired_at REAL NOT NULL,
                     expires_at REAL NOT NULL
+                )
+                """
+            )
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dataset_covers (
+                    source_id TEXT PRIMARY KEY,
+                    cover_json TEXT NOT NULL,
+                    updated_at TEXT
                 )
                 """
             )
@@ -1112,34 +1517,84 @@ class SqliteSubmissionStore(SubmissionStore):
                 data.pop(optional, None)
         return data
 
-    def get_submission(self, source_id: str, version: str) -> Optional[Dict[str, Any]]:
+    def get_submission(
+        self, source_id: str, version: str, *, consistent: Optional[bool] = None
+    ) -> Optional[Dict[str, Any]]:
         # The reserved publish-lock version is never a submission (see the
         # DynamoDB backend, where the lock shares the submissions table).
         if is_reserved_version(version):
             return None
-        cur = self.conn.execute(
-            "SELECT * FROM submissions WHERE source_id = ? AND version = ?",
-            (source_id, version),
-        )
-        row = cur.fetchone()
-        return self._row_to_dict(row) if row else None
+        scope = self._cache_scope()
+        if consistent is not True:
+            cached = get_cached_submission(scope, source_id, version)
+            if cached is not None:
+                return self._overlay_pending_views(cached)
+        with self._lock:
+            cur = self.conn.execute(
+                "SELECT * FROM submissions WHERE source_id = ? AND version = ?",
+                (source_id, version),
+            )
+            row = cur.fetchone()
+        item = self._row_to_dict(row) if row else None
+        if item is not None:
+            set_cached_submission(scope, source_id, version, item)
+        return self._overlay_pending_views(item)
 
     def get_by_legacy_source_id(self, legacy_source_id: str) -> Optional[Dict[str, Any]]:
         if not legacy_source_id:
             return None
-        cur = self.conn.execute(
-            "SELECT * FROM submissions WHERE legacy_source_id = ? LIMIT 1",
-            (legacy_source_id,),
-        )
-        row = cur.fetchone()
-        return self._row_to_dict(row) if row else None
+        scope = self._cache_scope()
+        cached = get_cached_legacy(scope, legacy_source_id)
+        if cached is not None:
+            return self._overlay_pending_views(cached)
+        with self._lock:
+            cur = self.conn.execute(
+                "SELECT * FROM submissions WHERE legacy_source_id = ? LIMIT 1",
+                (legacy_source_id,),
+            )
+            row = cur.fetchone()
+        item = self._row_to_dict(row) if row else None
+        if item is not None:
+            set_cached_legacy(scope, legacy_source_id, item)
+        return self._overlay_pending_views(item)
 
-    def list_versions(self, source_id: str) -> List[Dict[str, Any]]:
-        cur = self.conn.execute(
-            "SELECT * FROM submissions WHERE source_id = ?",
-            (source_id,),
-        )
-        return [self._row_to_dict(row) for row in cur.fetchall()]
+    def list_versions(
+        self,
+        source_id: str,
+        *,
+        consistent: Optional[bool] = None,
+        public_only: bool = False,
+    ) -> List[Dict[str, Any]]:
+        scope = self._cache_scope()
+        if consistent is not True:
+            cached = (
+                get_cached_public_versions(scope, source_id)
+                if public_only
+                else get_cached_versions(scope, source_id)
+            )
+            if cached is not None:
+                return [self._overlay_pending_views(item) for item in cached]
+            legacy = get_cached_legacy(scope, source_id)
+            if legacy is not None and legacy.get("source_id") != source_id:
+                return []
+        with self._lock:
+            cur = self.conn.execute(
+                "SELECT * FROM submissions WHERE source_id = ?",
+                (source_id,),
+            )
+            rows = cur.fetchall()
+        items = [self._row_to_dict(row) for row in rows]
+        if items:
+            if not set_cached_versions(scope, source_id, items):
+                set_cached_public_versions(scope, source_id, items)
+                if public_only:
+                    cached_pub = get_cached_public_versions(scope, source_id)
+                    if cached_pub is not None:
+                        return [self._overlay_pending_views(item) for item in cached_pub]
+        return [self._overlay_pending_views(item) for item in items]
+
+    def list_public_versions(self, source_id: str) -> List[Dict[str, Any]]:
+        return self.list_versions(source_id, public_only=True)
 
     def _write_submission(self, record: Dict[str, Any]) -> None:
         record = prepare_for_write(record)
@@ -1171,88 +1626,106 @@ class SqliteSubmissionStore(SubmissionStore):
             link_health_checked_at = link_health_checked_at or link_health.get("checked_at")
             link_health = json.dumps(link_health)
 
-        with self.conn:
-            self.conn.execute(
-                """
-                INSERT OR REPLACE INTO submissions (
-                    source_id, version, versioned_source_id, user_id, user_email,
-                    organization, status, curation_queue, dataset_mdata, test, created_at, updated_at, action_id,
-                    doi, dataset_doi, legacy_source_id, published_at, approved_at, approved_by, rejected_at, rejected_by,
-                    rejection_reason, curation_history, dataset_profile, metadata_updated_at,
-                    title_description_embedding, embedding_model, embedding_generated_at,
-                    view_count, download_count, sync_content_hash, search_synced_hash,
-                    last_synced_at, acl, source_name, root_version, previous_version,
-                    link_health, link_health_checked_at, file_count, total_bytes
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    record.get("source_id"),
-                    record.get("version"),
-                    record.get("versioned_source_id"),
-                    record.get("user_id"),
-                    record.get("user_email"),
-                    record.get("organization"),
-                    record.get("status"),
-                    record.get("curation_queue"),
-                    dataset_mdata,
-                    int(record.get("test") or 0),
-                    record.get("created_at"),
-                    record.get("updated_at"),
-                    record.get("action_id"),
-                    record.get("doi"),
-                    record.get("dataset_doi"),
-                    record.get("legacy_source_id"),
-                    record.get("published_at"),
-                    record.get("approved_at"),
-                    record.get("approved_by"),
-                    record.get("rejected_at"),
-                    record.get("rejected_by"),
-                    record.get("rejection_reason"),
-                    curation_history,
-                    dataset_profile,
-                    record.get("metadata_updated_at"),
-                    embedding,
-                    record.get("embedding_model"),
-                    record.get("embedding_generated_at"),
-                    int(record.get("view_count") or 0),
-                    int(record.get("download_count") or 0),
-                    record.get("sync_content_hash"),
-                    record.get("search_synced_hash"),
-                    record.get("last_synced_at"),
-                    acl,
-                    record.get("source_name"),
-                    record.get("root_version"),
-                    record.get("previous_version"),
-                    link_health,
-                    link_health_checked_at,
-                    _optional_int(record.get("file_count")),
-                    _optional_int(record.get("total_bytes")),
-                ),
-            )
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT OR REPLACE INTO submissions (
+                        source_id, version, versioned_source_id, user_id, user_email,
+                        organization, status, curation_queue, dataset_mdata, test, created_at, updated_at, action_id,
+                        doi, dataset_doi, legacy_source_id, published_at, approved_at, approved_by, rejected_at, rejected_by,
+                        rejection_reason, curation_history, dataset_profile, metadata_updated_at,
+                        title_description_embedding, embedding_model, embedding_generated_at,
+                        view_count, download_count, sync_content_hash, search_synced_hash,
+                        last_synced_at, acl, source_name, root_version, previous_version,
+                        link_health, link_health_checked_at, file_count, total_bytes
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record.get("source_id"),
+                        record.get("version"),
+                        record.get("versioned_source_id"),
+                        record.get("user_id"),
+                        record.get("user_email"),
+                        record.get("organization"),
+                        record.get("status"),
+                        record.get("curation_queue"),
+                        dataset_mdata,
+                        int(record.get("test") or 0),
+                        record.get("created_at"),
+                        record.get("updated_at"),
+                        record.get("action_id"),
+                        record.get("doi"),
+                        record.get("dataset_doi"),
+                        record.get("legacy_source_id"),
+                        record.get("published_at"),
+                        record.get("approved_at"),
+                        record.get("approved_by"),
+                        record.get("rejected_at"),
+                        record.get("rejected_by"),
+                        record.get("rejection_reason"),
+                        curation_history,
+                        dataset_profile,
+                        record.get("metadata_updated_at"),
+                        embedding,
+                        record.get("embedding_model"),
+                        record.get("embedding_generated_at"),
+                        int(record.get("view_count") or 0),
+                        int(record.get("download_count") or 0),
+                        record.get("sync_content_hash"),
+                        record.get("search_synced_hash"),
+                        record.get("last_synced_at"),
+                        acl,
+                        record.get("source_name"),
+                        record.get("root_version"),
+                        record.get("previous_version"),
+                        link_health,
+                        link_health_checked_at,
+                        _optional_int(record.get("file_count")),
+                        _optional_int(record.get("total_bytes")),
+                    ),
+                )
+            self._sync_changes()
 
     def put_submission(self, record: Dict[str, Any]) -> None:
         _reject_reserved_version(record.get("version"))
         self._write_submission(record)
+        invalidate_source(
+            str(record.get("source_id") or ""),
+            legacy_source_id=record.get("legacy_source_id"),
+        )
+        invalidate_search()
 
     def upsert_submission(self, record: Dict[str, Any]) -> None:
         _reject_reserved_version(record.get("version"))
+        sid = str(record.get("source_id") or "")
+        ver = str(record.get("version") or "")
+        if "view_count" in record and record.get("view_count") is not None and sid and ver:
+            discard_pending_views(store_scope=self._cache_scope(), source_id=sid, version=ver)
         self._write_submission(record)
+        invalidate_source(sid, legacy_source_id=record.get("legacy_source_id"))
+        invalidate_search()
 
     def update_status(self, source_id: str, version: str, status: str) -> None:
         _reject_reserved_version(version)
+        self.flush_pending_views(source_id=source_id, version=version)
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        with self.conn:
-            self.conn.execute(
-                "UPDATE submissions SET status = ?, curation_queue = ?, updated_at = ? "
-                "WHERE source_id = ? AND version = ?",
-                (
-                    status,
-                    status if status in CURATION_QUEUE_STATUSES else None,
-                    now,
-                    source_id,
-                    version,
-                ),
-            )
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE submissions SET status = ?, curation_queue = ?, updated_at = ? "
+                    "WHERE source_id = ? AND version = ?",
+                    (
+                        status,
+                        status if status in CURATION_QUEUE_STATUSES else None,
+                        now,
+                        source_id,
+                        version,
+                    ),
+                )
+            self._sync_changes()
+        invalidate_source(source_id)
+        invalidate_search()
 
     def update_submission_acl(
         self,
@@ -1267,19 +1740,24 @@ class SqliteSubmissionStore(SubmissionStore):
         normalized = normalize_acl(acl)
         if not normalized:
             raise ValueError("acl must be a non-empty list of principals")
+        self.flush_pending_views(source_id=source_id, version=version)
         acl_json = json.dumps(normalized)
-        with self.conn:
-            if preserve_updated_at:
-                self.conn.execute(
-                    "UPDATE submissions SET acl = ? WHERE source_id = ? AND version = ?",
-                    (acl_json, source_id, version),
-                )
-            else:
-                ts = updated_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-                self.conn.execute(
-                    "UPDATE submissions SET acl = ?, updated_at = ? WHERE source_id = ? AND version = ?",
-                    (acl_json, ts, source_id, version),
-                )
+        with self._lock:
+            with self.conn:
+                if preserve_updated_at:
+                    self.conn.execute(
+                        "UPDATE submissions SET acl = ? WHERE source_id = ? AND version = ?",
+                        (acl_json, source_id, version),
+                    )
+                else:
+                    ts = updated_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                    self.conn.execute(
+                        "UPDATE submissions SET acl = ?, updated_at = ? WHERE source_id = ? AND version = ?",
+                        (acl_json, ts, source_id, version),
+                    )
+            self._sync_changes()
+        invalidate_source(source_id)
+        invalidate_search()
 
     @staticmethod
     def _page_offset(start_key: Optional[Dict[str, Any]]) -> int:
@@ -1308,13 +1786,15 @@ class SqliteSubmissionStore(SubmissionStore):
         null and callers could never reach page 2.
         """
         offset = self._page_offset(start_key)
-        cur = self.conn.execute(
-            "SELECT * FROM submissions WHERE {} = ? ORDER BY {} LIMIT ? OFFSET ?".format(
-                where_column, order_by
-            ),
-            (where_value, limit + 1, offset),
-        )
-        rows = [self._row_to_dict(row) for row in cur.fetchall()]
+        with self._lock:
+            cur = self.conn.execute(
+                "SELECT * FROM submissions WHERE {} = ? ORDER BY {} LIMIT ? OFFSET ?".format(
+                    where_column, order_by
+                ),
+                (where_value, limit + 1, offset),
+            )
+            fetched = cur.fetchall()
+        rows = [self._row_to_dict(row) for row in fetched]
         has_more = len(rows) > limit
         rows = rows[:limit]
         next_key = {"offset": offset + limit} if has_more else None
@@ -1345,8 +1825,10 @@ class SqliteSubmissionStore(SubmissionStore):
             f"SELECT * FROM submissions WHERE curation_queue IN ({placeholders}) "
             "ORDER BY updated_at DESC LIMIT ?"
         )
-        cur = self.conn.execute(query, (*statuses, limit))
-        return [self._row_to_dict(row) for row in cur.fetchall()]
+        with self._lock:
+            cur = self.conn.execute(query, (*statuses, limit))
+            fetched = cur.fetchall()
+        return [self._row_to_dict(row) for row in fetched]
 
     def scan_by_transfer_status(self, transfer_status: str) -> List[Dict[str, Any]]:
         # Transfer fields aren't persisted in the SQLite schema (dev-only store).
@@ -1356,11 +1838,14 @@ class SqliteSubmissionStore(SubmissionStore):
     def update_profile(self, source_id: str, version: str, profile_json: str) -> None:
         _reject_reserved_version(version)
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        with self.conn:
-            self.conn.execute(
-                "UPDATE submissions SET dataset_profile = ?, updated_at = ? WHERE source_id = ? AND version = ?",
-                (profile_json, now, source_id, version),
-            )
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE submissions SET dataset_profile = ?, updated_at = ? WHERE source_id = ? AND version = ?",
+                    (profile_json, now, source_id, version),
+                )
+            self._sync_changes()
+        invalidate_source(source_id)
 
     def update_listing_profile(
         self,
@@ -1371,17 +1856,20 @@ class SqliteSubmissionStore(SubmissionStore):
         total_bytes: int,
     ) -> None:
         _reject_reserved_version(version)
-        with self.conn:
-            cur = self.conn.execute(
-                "UPDATE submissions SET dataset_profile = ?, file_count = ?, total_bytes = ? "
-                "WHERE source_id = ? AND version = ? "
-                "AND (dataset_profile IS NULL OR dataset_profile = '')",
-                (profile_json, int(file_count), int(total_bytes), source_id, version),
-            )
+        with self._lock:
+            with self.conn:
+                cur = self.conn.execute(
+                    "UPDATE submissions SET dataset_profile = ?, file_count = ?, total_bytes = ? "
+                    "WHERE source_id = ? AND version = ? "
+                    "AND (dataset_profile IS NULL OR dataset_profile = '')",
+                    (profile_json, int(file_count), int(total_bytes), source_id, version),
+                )
+            self._sync_changes()
         if cur.rowcount != 1:
             raise ListingProfileConflict(
                 f"{source_id} v{version}: missing, or already has a dataset_profile"
             )
+        invalidate_source(source_id)
 
     def update_embedding(
         self,
@@ -1391,13 +1879,16 @@ class SqliteSubmissionStore(SubmissionStore):
         model: str,
     ) -> None:
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        with self.conn:
-            self.conn.execute(
-                "UPDATE submissions SET title_description_embedding = ?, "
-                "embedding_model = ?, embedding_generated_at = ?, updated_at = ? "
-                "WHERE source_id = ? AND version = ?",
-                (json.dumps(embedding), model, now, now, source_id, version),
-            )
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE submissions SET title_description_embedding = ?, "
+                    "embedding_model = ?, embedding_generated_at = ?, updated_at = ? "
+                    "WHERE source_id = ? AND version = ?",
+                    (json.dumps(embedding), model, now, now, source_id, version),
+                )
+            self._sync_changes()
+        invalidate_source(source_id)
 
     def update_link_health(
         self,
@@ -1406,45 +1897,90 @@ class SqliteSubmissionStore(SubmissionStore):
         payload: Dict[str, Any],
     ) -> None:
         _reject_reserved_version(version)
+        self.flush_pending_views(source_id=source_id, version=version)
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         normalized = _link_health_for_write(payload)
-        with self.conn:
-            self.conn.execute(
-                "UPDATE submissions SET link_health = ?, link_health_checked_at = ?, "
-                "updated_at = ? WHERE source_id = ? AND version = ?",
-                (
-                    json.dumps(normalized),
-                    normalized.get("checked_at") or now,
-                    now,
-                    source_id,
-                    version,
-                ),
-            )
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE submissions SET link_health = ?, link_health_checked_at = ?, "
+                    "updated_at = ? WHERE source_id = ? AND version = ?",
+                    (
+                        json.dumps(normalized),
+                        normalized.get("checked_at") or now,
+                        now,
+                        source_id,
+                        version,
+                    ),
+                )
+            self._sync_changes()
+        invalidate_source(source_id)
 
     def list_all(self, limit: int = 1000) -> List[Dict[str, Any]]:
-        cur = self.conn.execute(
-            "SELECT * FROM submissions ORDER BY updated_at DESC LIMIT ?",
-            (limit,),
-        )
-        return [self._row_to_dict(row) for row in cur.fetchall()]
+        with self._lock:
+            cur = self.conn.execute(
+                "SELECT * FROM submissions ORDER BY updated_at DESC LIMIT ?",
+                (limit,),
+            )
+            rows = cur.fetchall()
+        return [self._row_to_dict(row) for row in rows]
 
     def list_fanout_candidates(self, limit: int = 100000) -> List[Dict[str, Any]]:
-        cur = self.conn.execute(
-            "SELECT source_id, version, status, acl, dataset_mdata, embedding_model, "
-            "embedding_generated_at, metadata_updated_at, link_health, "
-            "link_health_checked_at FROM submissions ORDER BY source_id, version LIMIT ?",
-            (limit,),
-        )
-        return [self._row_to_dict(row) for row in cur.fetchall()]
-
-    def increment_counter(self, source_id: str, version: str, counter: str) -> None:
-        _reject_reserved_version(version)
-        with self.conn:
-            self.conn.execute(
-                f"UPDATE submissions SET {counter} = COALESCE({counter}, 0) + 1 "
-                "WHERE source_id = ? AND version = ?",
-                (source_id, version),
+        with self._lock:
+            cur = self.conn.execute(
+                "SELECT source_id, version, status, acl, dataset_mdata, embedding_model, "
+                "embedding_generated_at, metadata_updated_at, link_health, "
+                "link_health_checked_at FROM submissions ORDER BY source_id, version LIMIT ?",
+                (limit,),
             )
+            rows = cur.fetchall()
+        return [self._row_to_dict(row) for row in rows]
+
+    def list_public_search_candidates(self, limit: int = 100000) -> List[Dict[str, Any]]:
+        with self._lock:
+            cur = self.conn.execute(
+                "SELECT source_id, version, status, acl, dataset_mdata, organization, "
+                "doi, dataset_doi, created_at, published_at, updated_at, file_count, "
+                "total_bytes, view_count FROM submissions WHERE status = 'published' "
+                "ORDER BY updated_at DESC LIMIT ?",
+                (limit,),
+            )
+            rows = cur.fetchall()
+        return [self._row_to_dict(row) for row in rows]
+
+    def _apply_counter_delta(
+        self, source_id: str, version: str, counter: str, delta: int
+    ) -> None:
+        if counter not in self._ALLOWED_COUNTERS:
+            raise ValueError(f"Invalid counter name: {counter}")
+        _reject_reserved_version(version)
+        delta_int = int(delta)
+        if delta_int <= 0:
+            return
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    f"UPDATE submissions SET {counter} = COALESCE({counter}, 0) + ? "
+                    "WHERE source_id = ? AND version = ?",
+                    (delta_int, source_id, version),
+                )
+            self._sync_changes()
+
+    def increment_counter(
+        self, source_id: str, version: str, counter: str, delta: int = 1
+    ) -> None:
+        if counter not in self._ALLOWED_COUNTERS:
+            raise ValueError(f"Invalid counter name: {counter}")
+        _reject_reserved_version(version)
+        delta_int = int(delta)
+        if delta_int <= 0:
+            return
+        scope = self._cache_scope()
+        if counter == "view_count":
+            record_buffered_view(self, scope, source_id, version, delta=delta_int)
+            return
+        self._apply_counter_delta(source_id, version, counter, delta_int)
+        bump_cached_counter(scope, source_id, version, counter, delta_int)
 
     # -- publish lock (B-16) ------------------------------------------------
 
@@ -1453,36 +1989,181 @@ class SqliteSubmissionStore(SubmissionStore):
     ) -> bool:
         now = time.time()
         try:
-            with self.conn:
-                # Clear an expired lock first, then let the PRIMARY KEY decide
-                # the winner. Both statements run in one transaction.
-                self.conn.execute(
-                    "DELETE FROM publish_locks WHERE source_id = ? AND expires_at <= ?",
-                    (source_id, now),
-                )
-                self.conn.execute(
-                    "INSERT INTO publish_locks (source_id, owner, acquired_at, expires_at) "
-                    "VALUES (?, ?, ?, ?)",
-                    (source_id, owner, now, now + ttl_seconds),
-                )
+            with self._lock:
+                with self.conn:
+                    # Clear an expired lock first, then let the PRIMARY KEY decide
+                    # the winner. Both statements run in one transaction.
+                    self.conn.execute(
+                        "DELETE FROM publish_locks WHERE source_id = ? AND expires_at <= ?",
+                        (source_id, now),
+                    )
+                    self.conn.execute(
+                        "INSERT INTO publish_locks (source_id, owner, acquired_at, expires_at) "
+                        "VALUES (?, ?, ?, ?)",
+                        (source_id, owner, now, now + ttl_seconds),
+                    )
+                self._sync_changes()
             return True
         except sqlite3.IntegrityError:
+            self._sync_changes()
             return False
 
     def release_publish_lock(self, source_id: str, owner: str) -> bool:
-        with self.conn:
-            cur = self.conn.execute(
-                "DELETE FROM publish_locks WHERE source_id = ? AND owner = ?",
-                (source_id, owner),
-            )
+        with self._lock:
+            with self.conn:
+                cur = self.conn.execute(
+                    "DELETE FROM publish_locks WHERE source_id = ? AND owner = ?",
+                    (source_id, owner),
+                )
+            self._sync_changes()
         return cur.rowcount > 0
+
+    # -- dataset-level cover photo (non-versioned) --------------------------
+
+    def get_cover(self, source_id: str) -> Optional[Dict[str, Any]]:
+        if not source_id:
+            return None
+        with self._lock:
+            cur = self.conn.execute(
+                "SELECT cover_json FROM dataset_covers WHERE source_id = ?",
+                (source_id,),
+            )
+            row = cur.fetchone()
+        if not row:
+            return None
+        try:
+            parsed = json.loads(row["cover_json"])
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+
+    def get_covers(self, source_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+        unique_ids = list(dict.fromkeys(sid for sid in source_ids if sid))
+        if not unique_ids:
+            return {}
+        result: Dict[str, Dict[str, Any]] = {}
+        with self._lock:
+            for start in range(0, len(unique_ids), 200):
+                chunk = unique_ids[start:start + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self.conn.execute(
+                    f"SELECT source_id, cover_json FROM dataset_covers "
+                    f"WHERE source_id IN ({placeholders})",
+                    chunk,
+                )
+                for row in cur.fetchall():
+                    try:
+                        parsed = json.loads(row["cover_json"])
+                        if isinstance(parsed, dict):
+                            result[str(row["source_id"])] = parsed
+                    except Exception:
+                        continue
+        return result
+
+    def put_cover(self, source_id: str, cover: Dict[str, Any]) -> None:
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        payload = dict(cover)
+        payload["source_id"] = source_id
+        payload.setdefault("updated_at", now)
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO dataset_covers (source_id, cover_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(source_id) DO UPDATE SET
+                        cover_json = excluded.cover_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (source_id, json.dumps(payload), payload["updated_at"]),
+                )
+            self._sync_changes()
+        invalidate_source(source_id)
+
+    def delete_cover(self, source_id: str) -> None:
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    "DELETE FROM dataset_covers WHERE source_id = ?",
+                    (source_id,),
+                )
+            self._sync_changes()
+        invalidate_source(source_id)
+
+
+_store_cache_lock = threading.RLock()
+_store_cache: OrderedDict[Hashable, SubmissionStore] = OrderedDict()
+_STORE_CACHE_MAX_ENTRIES = 16
+
+
+def reset_store() -> None:
+    """Drop cached store instances (useful in tests)."""
+    with _store_cache_lock:
+        stores = list(_store_cache.values())
+        _store_cache.clear()
+    for store in stores:
+        conn = getattr(store, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_store() -> SubmissionStore:
     backend = os.environ.get("STORE_BACKEND", "dynamo").lower()
     if backend == "sqlite":
-        return SqliteSubmissionStore()
-    return DynamoSubmissionStore()
+        raw_path = os.environ.get("SQLITE_PATH", "/tmp/mdf_connect_v2.db")
+        if raw_path == ":memory:":
+            return SqliteSubmissionStore(raw_path)
+        abs_path = os.path.abspath(raw_path)
+        try:
+            current_inode: Optional[int] = os.stat(abs_path).st_ino
+        except OSError:
+            current_inode = None
+        cache_key: Hashable = ("sqlite", abs_path)
+        with _store_cache_lock:
+            cached = _store_cache.get(cache_key)
+            if (
+                isinstance(cached, SqliteSubmissionStore)
+                and current_inode is not None
+                and getattr(cached, "_db_inode", None) == current_inode
+            ):
+                _store_cache.move_to_end(cache_key)
+                return cached
+            store = SqliteSubmissionStore(abs_path)
+            old = _store_cache.pop(cache_key, None)
+            if old is not None and getattr(old, "conn", None) is not None:
+                try:
+                    old.conn.close()
+                except Exception:
+                    pass
+            _store_cache[cache_key] = store
+            while len(_store_cache) > _STORE_CACHE_MAX_ENTRIES:
+                _, evicted = _store_cache.popitem(last=False)
+                if getattr(evicted, "conn", None) is not None:
+                    try:
+                        evicted.conn.close()
+                    except Exception:
+                        pass
+            return store
+
+    import boto3
+
+    region = os.environ.get("AWS_REGION", AWS_REGION)
+    endpoint_url = os.environ.get("DYNAMO_ENDPOINT_URL", DYNAMO_ENDPOINT_URL)
+    table_name = os.environ.get("DYNAMO_SUBMISSIONS_TABLE", DYNAMO_SUBMISSIONS_TABLE)
+    cache_key = ("dynamo", region, endpoint_url, table_name, id(boto3.resource))
+    with _store_cache_lock:
+        cached = _store_cache.get(cache_key)
+        if isinstance(cached, DynamoSubmissionStore):
+            _store_cache.move_to_end(cache_key)
+            return cached
+        store = DynamoSubmissionStore()
+        _store_cache[cache_key] = store
+        while len(_store_cache) > _STORE_CACHE_MAX_ENTRIES:
+            _store_cache.popitem(last=False)
+        return store
 
 
 def parse_pagination_key(key_str: Optional[str]) -> Optional[Dict[str, Any]]:

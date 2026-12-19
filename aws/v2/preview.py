@@ -13,11 +13,20 @@ Supported previews:
 
 import base64
 import csv
+import hashlib
 import io
 import json
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
+from v2.read_cache import (
+    get_cached_artifact,
+    get_cached_public_preview,
+    is_public_published_record,
+    record_fingerprint,
+    set_cached_artifact,
+    set_cached_public_preview,
+)
 from v2.storage import get_storage_backend
 
 
@@ -231,5 +240,131 @@ def generate_preview(
             pass
 
         return preview_binary(content, filename)
+
+
+def get_cached_profile(record: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Parse ``record['dataset_profile']`` with public-only bounded caching.
+
+    Avoids re-running ``json.loads`` on large dataset profiles on every
+    ``/preview/{id}``, ``/preview/{id}/files``, and ``/preview/{id}/sample``
+    request while strictly refusing to cache private, restricted, or
+    unpublished dataset profiles.
+    """
+    if not isinstance(record, dict):
+        return None
+    raw = record.get("dataset_profile")
+    if raw is None:
+        return None
+
+    cacheable = is_public_published_record(record)
+    fp = ""
+    if cacheable:
+        fp = record_fingerprint(record)
+        cached = get_cached_artifact(
+            "profile",
+            str(record.get("source_id") or ""),
+            str(record.get("version") or ""),
+            fp,
+        )
+        if cached is not None:
+            return cached
+
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return None
+    elif isinstance(raw, dict):
+        parsed = raw
+    else:
+        return None
+
+    if not isinstance(parsed, dict):
+        return None
+
+    if cacheable:
+        set_cached_artifact("profile", record, fp, parsed)
+    return parsed
+
+
+def get_cached_listing_profile(
+    source_id: str,
+    version: str,
+    loader: Callable[[], Optional[Dict[str, Any]]],
+    *,
+    is_public: bool,
+    cache_key: str = "listing",
+    ttl_seconds: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Load an S3/storage listing profile JSON with strict public-only caching.
+
+    When ``is_public=False``, bypasses the shared cache completely so private
+    or restricted listing profiles can never leak across callers.
+    """
+    if is_public:
+        cached = get_cached_public_preview(
+            source_id, version, cache_key, "listing-profile", variant="listing"
+        )
+        if cached is not None:
+            return cached
+
+    profile = loader()
+    if profile is not None and is_public:
+        set_cached_public_preview(
+            source_id,
+            version,
+            cache_key,
+            "listing-profile",
+            profile,
+            is_public=True,
+            variant="listing",
+            ttl_seconds=ttl_seconds,
+        )
+    return profile
+
+
+def generate_cached_preview(
+    source_id: str,
+    version: str,
+    path: str,
+    content: bytes,
+    filename: str,
+    *,
+    is_public: bool,
+    content_type: str = "",
+    max_rows: int = 20,
+    max_lines: int = 50,
+    ttl_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Generate a file preview with strict public-only bounded caching."""
+    content_hash = ""
+    variant = f"{filename}:{content_type}:{max_rows}:{max_lines}"
+    if is_public:
+        content_hash = hashlib.blake2b(content, digest_size=12).hexdigest()
+        cached = get_cached_public_preview(
+            source_id, version, path, content_hash, variant=variant
+        )
+        if cached is not None:
+            return cached
+
+    preview = generate_preview(
+        content,
+        filename,
+        content_type=content_type,
+        max_rows=max_rows,
+        max_lines=max_lines,
+    )
+    if is_public:
+        set_cached_public_preview(
+            source_id,
+            version,
+            path,
+            content_hash,
+            preview,
+            is_public=True,
+            variant=variant,
+            ttl_seconds=ttl_seconds,
+        )
+    return preview
 
 
