@@ -25,6 +25,7 @@ JOB_BUILD_EMBEDDING_SNAPSHOT = "build_embedding_snapshot"
 JOB_DISPATCH_EMBEDDING_REBUILD = "dispatch_embedding_rebuild"
 JOB_LINK_HEALTH = "link_health"
 JOB_LINK_HEALTH_SWEEP = "link_health_sweep"
+JOB_INGEST_COVER_PHOTO = "ingest_cover_photo"
 
 # How long a link_health result is considered current. A sweep skips records
 # checked inside this window unless it is run with force=True, so a nightly
@@ -437,6 +438,30 @@ def enqueue_link_health_sweep_job(
     return get_job_dispatcher().dispatch(JOB_LINK_HEALTH_SWEEP, payload)
 
 
+def enqueue_ingest_cover_job(
+    source_id: str,
+    dataset_path: str,
+    user_id: str,
+    *,
+    alt: Optional[str] = None,
+    caption: Optional[str] = None,
+    delay_seconds: int = 0,
+) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
+        "source_id": source_id,
+        "dataset_path": dataset_path,
+        "user_id": user_id,
+    }
+    if alt:
+        payload["alt"] = alt
+    if caption:
+        payload["caption"] = caption
+    dispatcher = get_job_dispatcher()
+    if isinstance(dispatcher, SQSJobDispatcher) and delay_seconds > 0:
+        return dispatcher.dispatch(JOB_INGEST_COVER_PHOTO, payload, delay_seconds=delay_seconds)
+    return dispatcher.dispatch(JOB_INGEST_COVER_PHOTO, payload)
+
+
 def process_job(job_type: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     if job_type == JOB_PROFILE_SUBMISSION:
         return _process_profile_submission(payload)
@@ -460,7 +485,57 @@ def process_job(job_type: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         return _process_link_health(payload)
     if job_type == JOB_LINK_HEALTH_SWEEP:
         return _process_link_health_sweep(payload)
+    if job_type == JOB_INGEST_COVER_PHOTO:
+        return _process_ingest_cover_photo(payload)
     raise ValueError(f"Unknown job type: {job_type}")
+
+
+def _process_ingest_cover_photo(payload: Dict[str, Any]) -> Dict[str, Any]:
+    from v2.covers import (
+        CoverError,
+        ingest_dataset_cover,
+        mark_failed_dataset_cover,
+    )
+    from v2.store import get_store
+
+    source_id = payload["source_id"]
+    dataset_path = payload["dataset_path"]
+    user_id = payload.get("user_id") or "system"
+    alt = payload.get("alt")
+    caption = payload.get("caption")
+
+    store = get_store()
+    record = store.get(source_id)
+    if not record:
+        return {"success": False, "source_id": source_id, "error": "Dataset not found"}
+
+    # Skip if the user already uploaded/replaced the cover before this job ran
+    existing = store.get_cover(source_id)
+    if existing and existing.get("status") == "ready" and existing.get("source_path") != dataset_path:
+        return {"success": True, "source_id": source_id, "skipped": True}
+
+    try:
+        cover = ingest_dataset_cover(
+            store,
+            record,
+            user_id,
+            dataset_path,
+            alt=alt,
+            caption=caption,
+        )
+        return {
+            "success": True,
+            "source_id": source_id,
+            "status": cover.get("status"),
+            "s3_key": cover.get("s3_key"),
+        }
+    except CoverError as exc:
+        # Retry transient network/upstream failures via SQS; record permanent
+        # validation/404 errors on the cover row so the owner sees why it failed.
+        if exc.status_code in (502, 503, 504):
+            raise JobExecutionError(str(exc), {"source_id": source_id}) from exc
+        mark_failed_dataset_cover(store, source_id, str(exc))
+        return {"success": False, "source_id": source_id, "error": str(exc)}
 
 
 def _process_profile_submission(payload: Dict[str, Any]) -> Dict[str, Any]:
