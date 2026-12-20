@@ -305,7 +305,20 @@ def _propagate_acl_to_prior_versions(
 
 
 def _refresh_public_indexes_after_visibility_change(source_id: str, reason: str) -> None:
-    """Drop stale in-process author links and schedule a public snapshot rebuild."""
+    """Drop stale in-process author links, sync/purge static card cache, and schedule snapshot rebuild."""
+    try:
+        from v2.static_cards import delete_static_card, sync_static_card
+
+        if reason == "acl_restricted":
+            # D3 fail-closed: delete the public static card immediately.
+            delete_static_card(source_id)
+        else:
+            sync_static_card(get_submission_store(), source_id, include_related=False)
+    except Exception:
+        logger.warning(
+            "Failed to sync static card cache for %s (%s)",
+            source_id, reason, exc_info=True,
+        )
     try:
         from v2.search import invalidate_author_index
 
@@ -1052,6 +1065,13 @@ async def withdraw(
             prev_record["dataset_mdata"] = json.dumps(prev_mdata)
             prev_record["updated_at"] = now
             store.upsert_submission(prev_record)
+
+    try:
+        from v2.static_cards import sync_static_card
+
+        sync_static_card(store, source_id, include_related=False)
+    except Exception:
+        logger.warning("Failed to sync static card after withdraw for %s", source_id, exc_info=True)
 
     return {
         "success": True,

@@ -523,6 +523,9 @@ def _process_ingest_cover_photo(payload: Dict[str, Any]) -> Dict[str, Any]:
             alt=alt,
             caption=caption,
         )
+        from v2.static_cards import sync_static_card
+
+        sync_static_card(store, source_id, include_related=False)
         return {
             "success": True,
             "source_id": source_id,
@@ -551,6 +554,9 @@ def _process_profile_submission(payload: Dict[str, Any]) -> Dict[str, Any]:
     store = get_store()
     profile = build_dataset_profile(stream_id, storage)
     store.update_profile(source_id, version, profile.model_dump_json())
+    from v2.static_cards import sync_static_card
+
+    sync_static_card(store, source_id, include_related=False)
     return {
         "success": True,
         "source_id": source_id,
@@ -1256,6 +1262,14 @@ def _publish_under_lock(store, source_id: str, version: str, mint_doi: bool) -> 
     submission.pop("publish_error", None)
     submission.pop("publish_error_at", None)
     store.upsert_submission(submission)
+
+    # Write-through static public card JSON (or delete immediately if restricted).
+    try:
+        from v2.static_cards import sync_static_card
+
+        result["static_card"] = sync_static_card(store, source_id, include_related=True)
+    except Exception:
+        logger.warning("Failed to sync static card for %s", source_id, exc_info=True)
 
     if became_non_public:
         from v2.search import invalidate_author_index

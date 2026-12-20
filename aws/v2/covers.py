@@ -1096,8 +1096,14 @@ def build_cover_photo_view(
     is_owner_or_curator: bool = False,
     storage: Optional[CoverStorage] = None,
     search_only: bool = False,
+    stable_urls_only: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """Build the client-facing ``cover_photo`` block with freshly signed URLs."""
+    """Build the client-facing ``cover_photo`` block with freshly signed URLs.
+
+    Pass ``stable_urls_only=True`` when serializing into long-lived static
+    caches (such as S3/CloudFront public card JSON) so short-lived presigned
+    S3 URLs are never embedded into cached files.
+    """
     if not cover or not isinstance(cover, dict):
         return None
     status = cover.get("status")
@@ -1114,7 +1120,6 @@ def build_cover_photo_view(
             return out
         return None
 
-    cov_storage = storage or get_cover_storage()
     sha_prefix = str(cover.get("sha256") or "")[:12]
     v_query = f"?v={sha_prefix}" if sha_prefix else ""
     stable_full = f"/datasets/{quote(source_id, safe='')}/cover{v_query}"
@@ -1123,7 +1128,13 @@ def build_cover_photo_view(
         + (f"&v={sha_prefix}" if sha_prefix else "")
     )
 
-    thumb_url = cov_storage.presign_get(cover.get("thumb_s3_key") or "") or stable_thumb
+    if stable_urls_only:
+        thumb_url = stable_thumb
+        full_url = stable_full
+    else:
+        cov_storage = storage or get_cover_storage()
+        thumb_url = cov_storage.presign_get(cover.get("thumb_s3_key") or "") or stable_thumb
+        full_url = cov_storage.presign_get(cover.get("s3_key") or "") or stable_full
     if search_only:
         view: Dict[str, Any] = {
             "thumb_url": thumb_url,
@@ -1135,7 +1146,6 @@ def build_cover_photo_view(
             view["alt"] = cover["alt"]
         return view
 
-    full_url = cov_storage.presign_get(cover.get("s3_key") or "") or stable_full
     view = {
         "status": "ready",
         "url": full_url,

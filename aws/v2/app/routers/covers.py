@@ -214,6 +214,10 @@ async def set_dataset_cover(
     except CoverError as exc:
         raise HTTPException(exc.status_code, str(exc))
 
+    from v2.static_cards import sync_static_card
+
+    sync_static_card(store, canonical_id, include_related=False)
+
     return {
         "success": True,
         "source_id": canonical_id,
@@ -241,6 +245,9 @@ async def delete_dataset_cover(
 
     canonical_id = record["source_id"]
     removed = remove_cover(store, canonical_id, storage=get_cover_storage())
+    from v2.static_cards import sync_static_card
+
+    sync_static_card(store, canonical_id, include_related=False)
     return {
         "success": True,
         "source_id": canonical_id,

@@ -293,6 +293,8 @@ Resources:
           EMBEDDING_SNAPSHOT_PREFIX: "embeddings/v1/"
           EMBEDDING_SNAPSHOT_PUBLIC_URL: !Ref EmbeddingSnapshotPublicUrl
           COVER_PHOTOS_BUCKET: !Sub "mdf-cover-photos-${Environment}-${AWS::AccountId}"
+          PUBLIC_CARDS_BUCKET: !Sub "mdf-public-cards-${Environment}-${AWS::AccountId}"
+          PUBLIC_CARDS_DISTRIBUTION_ID: !Ref PublicCardsCacheDistribution
           GITHUB_SYNC_TOKEN: !Ref GitHubSyncToken
           GITHUB_SYNC_REPO: !Ref GitHubSyncRepo
       Events:
@@ -319,6 +321,13 @@ Resources:
             BucketName: !Sub "mdf-embeddings-${Environment}-${AWS::AccountId}"
         - S3CrudPolicy:
             BucketName: !Sub "mdf-cover-photos-${Environment}-${AWS::AccountId}"
+        - S3CrudPolicy:
+            BucketName: !Sub "mdf-public-cards-${Environment}-${AWS::AccountId}"
+        - Statement:
+            Effect: Allow
+            Action:
+              - cloudfront:CreateInvalidation
+            Resource: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${PublicCardsCacheDistribution}"
         - Statement:
             Effect: Allow
             Action:
@@ -400,6 +409,8 @@ Resources:
           EMBEDDING_SNAPSHOT_PREFIX: "embeddings/v1/"
           EMBEDDING_SNAPSHOT_PUBLIC_URL: !Ref EmbeddingSnapshotPublicUrl
           COVER_PHOTOS_BUCKET: !Sub "mdf-cover-photos-${Environment}-${AWS::AccountId}"
+          PUBLIC_CARDS_BUCKET: !Sub "mdf-public-cards-${Environment}-${AWS::AccountId}"
+          PUBLIC_CARDS_DISTRIBUTION_ID: !Ref PublicCardsCacheDistribution
       Events:
         AsyncQueueEvent:
           Type: SQS
@@ -434,6 +445,13 @@ Resources:
             BucketName: !Sub "mdf-embeddings-${Environment}-${AWS::AccountId}"
         - S3CrudPolicy:
             BucketName: !Sub "mdf-cover-photos-${Environment}-${AWS::AccountId}"
+        - S3CrudPolicy:
+            BucketName: !Sub "mdf-public-cards-${Environment}-${AWS::AccountId}"
+        - Statement:
+            Effect: Allow
+            Action:
+              - cloudfront:CreateInvalidation
+            Resource: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${PublicCardsCacheDistribution}"
         - SQSPollerPolicy:
             QueueName: !GetAtt AsyncJobsQueue.QueueName
         # Fan-out and continuation jobs are sent from the worker itself
@@ -612,6 +630,92 @@ Resources:
             Prefix: staging/
             Status: Enabled
             ExpirationInDays: 1
+
+  # Pre-built static public JSON card cache (cards/{source_id}.json) fronted by
+  # CloudFront OAC. Strictly public + published records only — restricted,
+  # private, withdrawn, and deleted datasets are immediately deleted and edge-
+  # invalidated. Keeping S3 BlockPublicAccess enabled works even under strict
+  # account-level public-access blocks.
+  PublicCardsCacheBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "mdf-public-cards-${Environment}-${AWS::AccountId}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods: [GET, HEAD]
+            AllowedOrigins: ["*"]
+            AllowedHeaders: ["*"]
+            MaxAge: 3600
+
+  PublicCardsOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "mdf-public-cards-oac-${Environment}"
+        Description: !Sub "OAC for MDF public cards cache (${Environment})"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  PublicCardsCacheDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub "MDF public dataset card JSON cache (${Environment})"
+        Enabled: true
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: PublicCardsS3Origin
+            DomainName: !GetAtt PublicCardsCacheBucket.RegionalDomainName
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+            OriginAccessControlId: !Ref PublicCardsOriginAccessControl
+        DefaultCacheBehavior:
+          TargetOriginId: PublicCardsS3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          # AWS managed CachingOptimized policy (respects S3 Cache-Control)
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          # AWS managed SimpleCORS response headers policy
+          ResponseHeadersPolicyId: 60669652-455b-4ae9-85a4-c4c02393f86c
+        # Keep negative-cache TTL short (5s) so newly published cards appear
+        # immediately rather than sitting behind CloudFront's default 10s/5m error cache.
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ErrorCachingMinTTL: 5
+          - ErrorCode: 404
+            ErrorCachingMinTTL: 5
+
+  PublicCardsCacheBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PublicCardsCacheBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontOACReadCards
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "${PublicCardsCacheBucket.Arn}/cards/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${PublicCardsCacheDistribution}"
 
   # ===========================================================================
   # DynamoDB Tables
@@ -1072,6 +1176,18 @@ Outputs:
   CoverPhotosBucketName:
     Description: Private S3 bucket storing dataset cover photos
     Value: !Ref CoverPhotosBucket
+
+  PublicCardsCacheBucketName:
+    Description: Private S3 bucket storing pre-built public dataset card JSON files (fronted by CloudFront OAC)
+    Value: !Ref PublicCardsCacheBucket
+
+  PublicCardsCacheUrl:
+    Description: CloudFront HTTPS base URL for static public dataset cards (set as NEXT_PUBLIC_MDF_CARDS_CDN_URL in mdf-next2)
+    Value: !Sub "https://${PublicCardsCacheDistribution.DomainName}"
+
+  PublicCardsDistributionId:
+    Description: CloudFront distribution ID for static public card cache invalidations
+    Value: !Ref PublicCardsCacheDistribution
 
   ApiCustomDomainUrl:
     Condition: HasCustomDomain
