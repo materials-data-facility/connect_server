@@ -74,6 +74,7 @@ mdf_flow_info.json
 template.yaml
 samconfig.toml
 deploy.sh
+staging.sh
 Makefile
 Dockerfile
 requirements.txt
