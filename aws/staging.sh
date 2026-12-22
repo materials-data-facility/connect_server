@@ -22,6 +22,8 @@ QUEUE_URL="https://sqs.us-east-1.amazonaws.com/$ACCOUNT"
 REPO="materials-data-facility/connect_server"
 # Local bookmark: the commit this machine last deployed to staging.
 DEPLOYED_REF="refs/mdf/staging-deployed"
+# What CI tests. Keep in step with `paths` in .github/workflows/test-v2.yml.
+CI_PATHS=(v2 template.yaml samconfig.toml requirements.txt ../.github/workflows/test-v2.yml)
 
 say()  { printf '\n\033[1m%s\033[0m\n' "$*"; }
 ok()   { printf '  \033[32mok\033[0m    %s\n' "$*"; }
@@ -51,6 +53,21 @@ latest_changeset() {
     sed 's/^None$//'
 }
 
+# CI skips commits that leave the backend alone, so HEAD may have no run of its
+# own. Use the newest run whose backend code is identical to HEAD's.
+ci_result() {
+  local sha result
+  while read -r sha result; do
+    git merge-base --is-ancestor "$sha" HEAD 2>/dev/null || continue
+    git diff --quiet "$sha" HEAD -- "${CI_PATHS[@]}" || continue
+    echo "$result (${sha:0:7})"
+    return 0
+  done < <(gh run list --repo "$REPO" --branch "$(git branch --show-current)" --workflow test-v2.yml \
+    --limit 30 --json headSha,status,conclusion \
+    --jq '.[] | "\(.headSha) \(if .status == "completed" then .conclusion else .status end)"')
+  echo "none"
+}
+
 status() {
   require_aws
   say "Live on staging"
@@ -60,6 +77,7 @@ status() {
   echo "  jobs waiting: $(queue_depth mdf-async-jobs-staging), failed jobs: $(queue_depth mdf-async-jobs-dlq-staging)"
   say "This checkout"
   echo "  $(git branch --show-current): $(git log -1 --format='%h %cs %s')"
+  echo "  CI for this backend code: $(ci_result)"
   if git rev-parse -q --verify "$DEPLOYED_REF" >/dev/null; then
     echo "  last deployed from this machine: $(git log -1 --format='%h %cs %s' "$DEPLOYED_REF")"
     local pending
@@ -90,10 +108,8 @@ preflight() {
   git fetch -q origin
   [[ "$(git rev-parse -q --verify "origin/$branch" || true)" == "$sha" ]] ||
     die "$branch has commits that are not on GitHub. Run: git push origin $branch"
-  ci=$(gh run list --repo "$REPO" --commit "$sha" --workflow test-v2.yml --limit 1 \
-    --json status,conclusion --jq '.[0] | if . == null then "none" elif .status != "completed" then .status else .conclusion end')
-  # test-v2.yml only runs when aws/ changes, so a docs-only commit reports "none".
-  [[ "$ci" == "success" ]] || die "CI for ${sha:0:7} is '$ci', not 'success'."
+  ci=$(ci_result)
+  [[ "$ci" == success* ]] || die "CI for this backend code is '$ci', not 'success'."
   ok "$branch (${sha:0:7}) is pushed and CI passed"
 }
 
