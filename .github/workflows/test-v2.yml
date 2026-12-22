@@ -2,11 +2,8 @@ name: V2 Backend Tests
 
 on:
   push:
-    branches:
-      - main
-      - prod
-      - v2-backend-curation
-      - release-burndown-wave1
+    # Every branch: a fixed list silently skipped new working branches.
+    branches: ['**']
     paths:
       - "aws/v2/**"
       - "aws/template.yaml"
