@@ -111,6 +111,19 @@ preflight() {
   ci=$(ci_result)
   [[ "$ci" == success* ]] || die "CI for this backend code is '$ci', not 'success'."
   ok "$branch (${sha:0:7}) is pushed and CI passed"
+  require_cdn_access
+}
+
+# The stack's outputs read the card CDN's address. Without this permission AWS
+# applies the update, fails at the end and rolls everything back.
+require_cdn_access() {
+  local id
+  id=$(aws cloudformation describe-stack-resource --stack-name "$STACK" \
+    --logical-resource-id PublicCardsCacheDistribution \
+    --query 'StackResourceDetail.PhysicalResourceId' --output text 2>/dev/null) || return 0
+  aws cloudfront get-distribution --id "$id" >/dev/null 2>&1 ||
+    die "'$AWS_PROFILE' cannot read CloudFront distribution $id. It needs cloudfront:GetDistribution."
+  ok "the deploy login can read the card CDN"
 }
 
 plan() {

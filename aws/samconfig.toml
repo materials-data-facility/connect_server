@@ -48,6 +48,8 @@ s3_bucket = "mdf-sam-deployments-staging-557062710055"
 s3_prefix = "mdf-connect-v2"
 region = "us-east-1"
 capabilities = "CAPABILITY_IAM CAPABILITY_AUTO_EXPAND"
+# Not inherited from [default]. CI passes --no-confirm-changeset.
+confirm_changeset = true
 # DataCite credentials are NOT stored here — deploy.sh resolves them from SSM
 # (/mdf/staging/datacite-username, /mdf/staging/datacite-password) and refuses
 # to deploy without them while UseMockDatacite=false.
@@ -117,6 +119,8 @@ s3_bucket = "mdf-sam-deployments-prod-557062710055"
 s3_prefix = "mdf-connect-v2"
 region = "us-east-1"
 capabilities = "CAPABILITY_IAM CAPABILITY_AUTO_EXPAND"
+# Not inherited from [default]. CI passes --no-confirm-changeset.
+confirm_changeset = true
 # Curation is gated to members of the MDF curators Globus group
 # (AllowAllCurators=false + CuratorGroupIds), with Ben Blaiszik — the primary
 # curator in every environment — named directly in CuratorUserIds as break-glass,
