@@ -227,7 +227,9 @@ def _build_permissions(auth: Optional[AuthContext], record: Dict[str, Any]) -> D
     status = record.get("status", "")
 
     return {
-        "can_edit": (owner or curator) and status in _EDITABLE_STATUSES,
+        # Mirrors edit_metadata: a withdrawn version is a curator's to correct.
+        "can_edit": ((owner or curator) and status in _EDITABLE_STATUSES)
+        or (curator and status == "withdrawn"),
         "can_delete": curator,
         "can_curate": curator and status == "pending_curation",
     }

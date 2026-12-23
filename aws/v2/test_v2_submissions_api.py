@@ -571,8 +571,9 @@ class TestMetadataEdit:
         )
         assert resp.status_code == 400
 
-    def test_edit_wrong_status_returns_400(self, env):
-        """Cannot edit metadata on a withdrawn submission."""
+    def test_edit_wrong_status_returns_400(self, env, monkeypatch):
+        """An owner cannot edit metadata on a withdrawn submission."""
+        monkeypatch.setenv("ALLOW_ALL_CURATORS", "false")
         client = TestClient(app)
         result = _submit(client)
         source_id = result["source_id"]
@@ -2315,3 +2316,95 @@ class TestVersionOrdering:
             f"/versions/{source_id}", headers=HEADERS, params={"limit": 2, "offset": 0},
         ).json()
         assert [v["version"] for v in first_page["versions"]] == ["1.0", "2.0"]
+
+
+class TestCuratorEditsAnyRecord:
+    """A curator may edit anyone's record; an edit never lands on another version."""
+
+    @pytest.fixture(autouse=True)
+    def _one_curator(self, env, monkeypatch):
+        monkeypatch.setenv("ALLOW_ALL_CURATORS", "false")
+        monkeypatch.setenv("CURATOR_USER_IDS", CURATOR_HEADERS["X-User-Id"])
+        self.client = TestClient(app)
+
+    def _new(self, status):
+        source_id = _submit(self.client)["source_id"]
+        action = {
+            "published": ("curation/{}/approve", {}, CURATOR_HEADERS),
+            "rejected": ("curation/{}/reject", {"reason": "no"}, CURATOR_HEADERS),
+            "withdrawn": ("submissions/{}/withdraw", {}, HEADERS),
+            "deleted": ("submissions/{}/delete", {"reason": "spam"}, CURATOR_HEADERS),
+        }.get(status)
+        if action:
+            path, body, headers = action
+            resp = self.client.post("/" + path.format(source_id), headers=headers, json=body)
+            assert resp.status_code == 200, resp.json()
+        return source_id
+
+    def _edit(self, source_id, headers=CURATOR_HEADERS, **body):
+        body = {"title": "Corrected title", "version": "1.0", **body}
+        return self.client.post(f"/submissions/{source_id}/metadata", headers=headers, json=body)
+
+    def _add_version(self, source_id, version, status):
+        """A later version in the given state, stored the way the API stores one."""
+        from v2.store import get_store
+
+        store = get_store()
+        record = dict(store.get_submission(source_id, "1.0"))
+        record.update(version=version, versioned_source_id=f"{source_id}-{version}", status=status)
+        store.upsert_submission(record)
+
+    @pytest.mark.parametrize("status", ["pending_curation", "rejected", "withdrawn", "published"])
+    def test_curator_edits_someone_elses_record(self, status):
+        source_id = self._new(status)
+        card = self.client.get(f"/card/{source_id}?version=1.0", headers=CURATOR_HEADERS).json()
+        assert card["permissions"]["can_edit"] is True
+        resp = self._edit(source_id)
+        assert resp.status_code == 200, resp.json()
+        saved = _status(self.client, source_id, resp.json().get("new_version", "1.0"), CURATOR_HEADERS)
+        assert saved["dataset_mdata"]["title"] == "Corrected title"
+        # Still the submitter's record, in the state it was in.
+        assert saved["user_id"] == HEADERS["X-User-Id"]
+        assert saved["status"] == status
+
+    @pytest.mark.parametrize("status", ["pending_curation", "rejected", "withdrawn", "published"])
+    def test_a_stranger_cannot(self, status):
+        source_id = self._new(status)
+        assert self._edit(source_id, headers=OTHER_HEADERS).status_code == 403
+
+    def test_the_owner_of_a_withdrawn_version_cannot(self):
+        source_id = self._new("withdrawn")
+        card = self.client.get(f"/card/{source_id}?version=1.0", headers=HEADERS).json()
+        assert card["permissions"]["can_edit"] is False
+        assert self._edit(source_id, headers=HEADERS).status_code == 400
+
+    def test_a_deleted_version_stays_closed(self):
+        assert self._edit(self._new("deleted")).status_code == 400
+
+    @pytest.mark.parametrize("status", ["withdrawn", "rejected", "deleted"])
+    def test_a_dead_newer_version_neither_blocks_nor_is_overwritten(self, status):
+        source_id = self._new("published")
+        self._add_version(source_id, "1.1", status)
+        resp = self._edit(source_id)
+        assert resp.status_code == 200, resp.json()
+        assert resp.json()["new_version"] == "1.2"
+        from v2.store import get_store
+
+        kept = get_store().get_submission(source_id, "1.1")
+        assert kept["status"] == status
+        assert "Corrected title" not in json.dumps(kept["dataset_mdata"])
+
+    @pytest.mark.parametrize("status, says", [
+        ("pending_curation", "waiting for review"),
+        ("approved", "still publishing"),
+        ("published", "Edit that one instead"),
+    ])
+    def test_a_live_newer_version_refuses_the_edit(self, status, says):
+        source_id = self._new("published")
+        self._add_version(source_id, "1.1", status)
+        resp = self._edit(source_id)
+        assert resp.status_code == 409
+        assert says in resp.json()["detail"] and "1.1" in resp.json()["detail"]
+        # Refused before anything was written.
+        before = _status(self.client, source_id, "1.0", CURATOR_HEADERS)["dataset_mdata"]
+        assert before["title"] == "Test Dataset" and before.get("latest") is not False

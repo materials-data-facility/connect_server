@@ -724,6 +724,35 @@ def _validated_acl(acl: Optional[List[str]]) -> List[str]:
     return entries
 
 
+def _next_edit_version(store: SubmissionStore, submission: Dict[str, Any]) -> str:
+    """The version number an edit of this published version is saved as.
+
+    Editing makes a new version, so it only makes sense from the newest one
+    that counts. A newer version that is live, in review or publishing is
+    refused by name: saving over it would lose it, and saving past it would
+    bring back the text it replaced. Withdrawn, returned and deleted versions
+    do not block the edit, but their numbers are taken.
+    """
+    version = submission.get("version")
+    own_key = _version_sort_key(submission)[0]
+    versions = store.list_versions(submission["source_id"])
+    newer = sorted(
+        (v for v in versions if _version_sort_key(v)[0] > own_key),
+        key=_version_sort_key,
+        reverse=True,
+    )
+    reasons = {
+        "published": "Version {newer} is newer than {version}. Edit that one instead.",
+        "pending_curation": "Version {newer} is waiting for review. Edit or decide that one first.",
+        "approved": "Version {newer} is still publishing. Try again in a few minutes.",
+    }
+    for record in newer:
+        reason = reasons.get(record.get("status"))
+        if reason:
+            raise HTTPException(409, reason.format(newer=record.get("version"), version=version))
+    return increment_version(newer[0].get("version") if newer else version, major=False)
+
+
 @router.post("/submissions/{source_id}/metadata")
 async def edit_metadata(
     source_id: str,
@@ -736,7 +765,10 @@ async def edit_metadata(
     ensure_submission_owner_or_curator(auth, submission)
 
     status = submission.get("status")
-    if status not in ("pending_curation", "rejected", "published"):
+    # A withdrawn version is out of its owner's hands, but a curator may still
+    # correct it. It is edited in place and stays withdrawn.
+    curator_only = status == "withdrawn" and is_curator(auth)
+    if status not in ("pending_curation", "rejected", "published") and not curator_only:
         if status == "approved":
             # Approved = the publish job is still running (seconds). Say so
             # instead of presenting a dead end.
@@ -834,7 +866,7 @@ async def edit_metadata(
 
     if status == "published":
         # Auto-create a minor version bump
-        new_version = increment_version(version, major=False)
+        new_version = _next_edit_version(store, submission)
         new_versioned_id = "{}-{}".format(source_id, new_version)
         requires_curation = (
             bool(DATA_LOCATION_EDIT_FIELDS.intersection(updates))
@@ -971,7 +1003,7 @@ async def edit_metadata(
             "card": build_dataset_card(fresh),
         }
 
-    # pending_curation or rejected: update in-place
+    # pending_curation, rejected, or withdrawn (curators): update in-place
     submission["dataset_mdata"] = json.dumps(existing_mdata)
     submission["acl"] = effective_acl
     submission["updated_at"] = now
