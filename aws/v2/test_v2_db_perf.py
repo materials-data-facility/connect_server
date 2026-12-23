@@ -197,9 +197,17 @@ class TestDynamoReadCacheAndBudgets:
         assert store.get_by_legacy_source_id("ds_pub_v1")["source_id"] == "ds-pub"
         for _ in range(20):
             assert store.get_by_legacy_source_id("ds_pub_v1")["source_id"] == "ds-pub"
-            # Known legacy alias short-circuits list_versions without a base-table query
-            assert store.list_versions("ds_pub_v1") == []
         assert len(table.calls) == 2
+
+    def test_a_cached_alias_never_hides_the_dataset_that_holds_the_id(self, dynamo_store):
+        store, table = dynamo_store
+        table.items[("victim", "1.0")] = _make_record("victim", "1.0")
+        table.items[("evil", "1.0")] = _make_record("evil", "1.0", legacy_source_id="victim")
+
+        # The alias is cached first, then the real id is read cold.
+        assert store.get_by_legacy_source_id("victim")["source_id"] == "evil"
+        assert [v["source_id"] for v in store.list_versions("victim")] == ["victim"]
+        assert store.get_latest_published("victim", public_only=True)["source_id"] == "victim"
 
     def test_public_only_versions_strips_pending_while_full_list_preserves_it(self, dynamo_store):
         store, table = dynamo_store

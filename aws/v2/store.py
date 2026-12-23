@@ -606,11 +606,8 @@ class DynamoSubmissionStore(SubmissionStore):
             )
             if cached is not None:
                 return [self._overlay_pending_views(item) for item in cached]
-            # Avoid a redundant base-table query when source_id is already
-            # cached as a legacy alias pointing at a different canonical id.
-            legacy = get_cached_legacy(scope, source_id)
-            if legacy is not None and legacy.get("source_id") != source_id:
-                return []
+            # Never answer from the legacy-alias cache here: an alias says what
+            # another record claims, not that this id has no rows of its own.
 
         use_consistent = (
             consistent if consistent is not None else was_recently_mutated(source_id)
@@ -1574,9 +1571,6 @@ class SqliteSubmissionStore(SubmissionStore):
             )
             if cached is not None:
                 return [self._overlay_pending_views(item) for item in cached]
-            legacy = get_cached_legacy(scope, source_id)
-            if legacy is not None and legacy.get("source_id") != source_id:
-                return []
         with self._lock:
             cur = self.conn.execute(
                 "SELECT * FROM submissions WHERE source_id = ?",

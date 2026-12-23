@@ -67,9 +67,11 @@ from v2.submission_utils import (
     increment_version,
     latest_version,
     normalize_acl,
+    record_legacy_source_id,
     record_previous_version,
     record_root_version,
     reserved_extension_keys,
+    resolve_legacy_alias,
     resolve_record_acl,
     validate_source_id,
     validate_source_id_lenient,
@@ -418,6 +420,27 @@ def _reject_reserved_extensions(
             "use the top-level source_id/source_name fields instead".format(
                 ", ".join(repr(key) for key in reserved)
             ),
+        )
+
+
+def _reject_legacy_id_claim(
+    metadata: Dict[str, Any], existing: List[Dict[str, Any]]
+) -> None:
+    """400 when a payload names an old id the dataset does not already have.
+
+    ``extensions.legacy_source_id`` is promoted to the key that old links are
+    resolved by, so whoever sets it receives that id's traffic. Only migration
+    writes it. A migrated record sent back unchanged still passes.
+    """
+    claimed = _submitted_extensions(metadata).get("legacy_source_id")
+    if not claimed:
+        return
+    held = {record_legacy_source_id(record) for record in existing}
+    if not isinstance(claimed, str) or claimed not in held:
+        raise HTTPException(
+            400,
+            "extensions.legacy_source_id is set by MDF when a dataset is "
+            "migrated and cannot be added or changed",
         )
 
 
@@ -802,6 +825,7 @@ async def edit_metadata(
         # grandfathered mdf_source_id/mdf_source_name aliases are rejected here
         # rather than silently repointing the record's search facet key.
         _reject_reserved_extensions(updates, allow_deprecated=False)
+        _reject_legacy_id_claim(updates, [submission])
 
     if "data_sources" in updates:
         data_sources = updates["data_sources"]
@@ -1527,6 +1551,7 @@ async def submit(
 
     if update:
         ensure_dataset_update_permitted(auth, existing_versions, source_id)
+    _reject_legacy_id_claim(metadata, existing_versions)
 
     versioned_source_id = "{}-{}".format(source_id, version)
 
@@ -1918,7 +1943,7 @@ def _versions_for_public_id(
     versions = fetch(source_id)
     if versions:
         return source_id, versions
-    legacy = store.get_by_legacy_source_id(source_id)
+    legacy = resolve_legacy_alias(store, source_id)
     if legacy:
         canonical = legacy["source_id"]
         return canonical, fetch(canonical)

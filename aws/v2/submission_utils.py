@@ -372,6 +372,21 @@ def record_legacy_source_id(record: Dict[str, Any]) -> Optional[str]:
     return None
 
 
+def resolve_legacy_alias(store: Any, source_id: str) -> Optional[Dict[str, Any]]:
+    """The migrated record that used to be called ``source_id``, if any.
+
+    An old id only redirects when nothing holds that id today. Any dataset that
+    does (pending or withdrawn ones included) keeps it: otherwise a record
+    naming someone else's id as its own old one would answer for their dataset.
+    """
+    legacy = store.get_by_legacy_source_id(source_id)
+    if not legacy or not legacy.get("source_id") or legacy["source_id"] == source_id:
+        return None
+    if any(row.get("status") != "deleted" for row in store.list_versions(source_id)):
+        return None
+    return legacy
+
+
 def record_root_version(record: Dict[str, Any]) -> Optional[str]:
     """Bare root version: top-level, then the legacy composite in the blob."""
     if not isinstance(record, dict):

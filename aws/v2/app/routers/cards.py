@@ -30,7 +30,11 @@ from v2.citation import (
 from v2.covers import build_cover_photo_view
 from v2.dataset_card import build_agent_card, build_dataset_card
 from v2.store import SubmissionStore
-from v2.submission_utils import latest_version, validate_source_id_lenient
+from v2.submission_utils import (
+    latest_version,
+    resolve_legacy_alias,
+    validate_source_id_lenient,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +103,7 @@ def _resolve_published(
 
     # Legacy v1 id lookup: check if the canonical dataset has a newer
     # published version the caller cannot view before serving a migrated row.
-    legacy = store.get_by_legacy_source_id(source_id)
+    legacy = resolve_legacy_alias(store, source_id)
     canonical = legacy.get("source_id") if legacy else None
     if canonical and canonical != source_id:
         if version is not None:

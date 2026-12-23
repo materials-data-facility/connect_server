@@ -43,7 +43,7 @@ from v2.covers import (
 )
 from v2.search import dataset_is_public
 from v2.store import SubmissionStore
-from v2.submission_utils import latest_version
+from v2.submission_utils import latest_version, resolve_legacy_alias
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +77,7 @@ def _resolve_cover_target(
     """Resolve the newest submission version for ``source_id`` (including legacy aliases)."""
     versions = store.list_versions(source_id)
     if not versions:
-        legacy = store.get_by_legacy_source_id(source_id)
+        legacy = resolve_legacy_alias(store, source_id)
         if legacy and legacy.get("source_id"):
             canonical = legacy["source_id"]
             versions = store.list_versions(canonical)
