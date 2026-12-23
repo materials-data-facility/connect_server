@@ -82,11 +82,9 @@ _PRIORITY_NAME_TOKENS = (
 )
 
 # Hosts eligible to receive a forwarded Globus Bearer token when fetching a
-# dataset-sourced cover image on behalf of an authenticated user.
-_GLOBUS_TOKEN_HOST_SUFFIXES = (
-    ".globus.org",
-    ".data.globus.org",
-)
+# dataset-sourced cover image on behalf of an authenticated user. Exact hosts
+# only: names under *.data.globus.org belong to whoever runs that Globus server,
+# and the dataset's owner chooses the URL.
 _GLOBUS_TOKEN_EXACT_HOSTS = frozenset({
     "data.materialsdatafacility.org",
 })
@@ -621,9 +619,7 @@ def get_cover_storage() -> CoverStorage:
 
 def _host_allows_globus_token(url: str) -> bool:
     host = (urlsplit(url).hostname or "").strip().lower().rstrip(".")
-    if host in _GLOBUS_TOKEN_EXACT_HOSTS:
-        return True
-    return any(host.endswith(suffix) for suffix in _GLOBUS_TOKEN_HOST_SUFFIXES)
+    return host in _GLOBUS_TOKEN_EXACT_HOSTS
 
 
 def resolve_dataset_image_urls(

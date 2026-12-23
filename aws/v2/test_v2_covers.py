@@ -561,3 +561,50 @@ def test_cover_sentinel_is_reserved_and_invisible_to_version_reads(env_setup):
     assert store.get_submission("any-id", COVER_PHOTO_VERSION) is None
     with pytest.raises(ValueError):
         store.put_submission({"source_id": "any-id", "version": COVER_PHOTO_VERSION})
+
+
+@pytest.mark.parametrize("url, sent", [
+    ("https://data.materialsdatafacility.org/mdf_open/x/fig.png", True),
+    ("https://DATA.materialsdatafacility.org./mdf_open/x/fig.png", True),
+    # Anyone can run a Globus server under this name.
+    ("https://g-1a2b3c.fd635.8443.data.globus.org/x/fig.png", False),
+    ("https://app.globus.org/x/fig.png", False),
+    ("https://data.materialsdatafacility.org.evil.example/fig.png", False),
+    ("https://data.materialsdatafacility.org@evil.example/fig.png", False),
+])
+def test_the_users_globus_token_only_goes_to_mdf_storage(monkeypatch, url, sent):
+    from v2.covers import _download_with_ssrf_guard
+
+    monkeypatch.setattr("v2.covers.admit_url", lambda _: None)
+    seen: List[Optional[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("authorization"))
+        return httpx.Response(200, content=b"img")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        _download_with_ssrf_guard(url, globus_token="secret", client=http)
+    assert (seen == ["Bearer secret"]) is sent
+    assert sent or "secret" not in str(seen)
+
+
+def test_a_redirect_away_from_mdf_storage_drops_the_token(monkeypatch):
+    from v2.covers import _download_with_ssrf_guard
+
+    monkeypatch.setattr("v2.covers.admit_url", lambda _: None)
+    seen: List[Any] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.host, request.headers.get("authorization")))
+        if request.url.host == "data.materialsdatafacility.org":
+            return httpx.Response(302, headers={"location": "https://g-1.data.globus.org/fig.png"})
+        return httpx.Response(200, content=b"img")
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        _download_with_ssrf_guard(
+            "https://data.materialsdatafacility.org/fig.png", globus_token="secret", client=http
+        )
+    assert seen == [
+        ("data.materialsdatafacility.org", "Bearer secret"),
+        ("g-1.data.globus.org", None),
+    ]
